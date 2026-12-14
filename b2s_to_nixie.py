@@ -1,0 +1,1418 @@
+#!/usr/bin/env python3
+"""Create a Nixie picture + DMD layout from an UNMODIFIED directb2s file.
+
+GUI workflow: choose a directb2s, select its embedded artwork, draw a scoring
+rectangle, and export a PNG and .nix beside the table. Requires Pillow and Tkinter.
+
+The source .directb2s is opened read-only and is never written to.
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import hashlib
+import queue
+import threading
+from dataclasses import dataclass, replace
+from io import BytesIO
+import re
+import unicodedata
+import os
+from pathlib import Path
+import shutil
+import sys
+import tempfile
+from datetime import datetime
+import xml.etree.ElementTree as ET
+
+try:
+    from PIL import Image, ImageChops, ImageFilter, ImageTk
+except ImportError as exc:
+    raise SystemExit("Pillow is required. Install it with: py -3 -m pip install Pillow") from exc
+
+
+MIN_SIDE = 4
+BATCH_MIN_SCORE = 0.85
+
+# Build 7328 accepts exactly these DMD styles.
+STYLES = (
+    "Neon Plasma", "Red LED", "Green LED",
+    "Yellow LED", "Generic Plasma", "Generic LED",
+)
+
+
+@dataclass
+class PictureCandidate:
+    element_name: str
+    width: int
+    height: int
+    image: Image.Image
+    priority: int
+
+    @property
+    def description(self) -> str:
+        return f"{self.element_name}    ({self.width} x {self.height})"
+
+
+def local_tag(tag: str) -> str:
+    return tag.rsplit("}", 1)[-1]
+
+
+def decode_picture(value: str) -> Image.Image:
+    """Decode a common B2S XML base64 image attribute, converting only in memory."""
+    compact = "".join(value.split())
+    if ";base64," in compact[:100].lower():
+        compact = compact.split(",", 1)[1]
+    blob = base64.b64decode(compact, validate=True)
+    with Image.open(BytesIO(blob)) as img:
+        img.load()
+        if img.width < 16 or img.height < 16:
+            raise ValueError("Image is too small to be a FullDMD background")
+        return img.convert("RGBA" if "A" in img.getbands() else "RGB")
+
+
+def image_nodes(path, digest=None):
+    # Stream large XML files. Batch inspection fingerprints the same bytes it parses.
+    parser = ET.XMLParser()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(256 * 1024), b""):
+            if digest is not None:
+                digest.update(chunk)
+            parser.feed(chunk)
+    root = parser.close()
+    if local_tag(root.tag) != "DirectB2SData":
+        raise ValueError("This XML document is not a DirectB2SData backglass")
+
+    images = next((n for n in root if local_tag(n.tag) == "Images"), None)
+    if images is None:
+        raise ValueError("No <Images> section exists in the B2S file")
+
+    return images
+
+
+def picture_candidates(path: Path, *, dmd_only=False, digest=None, tags=None) -> list[PictureCandidate]:
+    """The editor offers all artwork. Batch never falls back to a backglass."""
+    images = image_nodes(path, digest)
+    found: list[PictureCandidate] = []
+    errors: list[str] = []
+    for node in images:
+        name = local_tag(node.tag)
+        # Prefer actual DMD artwork, but also permit selecting backglass images.
+        if not ("image" in name.lower()):
+            continue
+        if dmd_only and "dmd" not in name.lower():
+            continue
+        if tags is not None:
+            tags.append(name.lower())
+        value = node.get("Value") or node.get("Image")
+        if not value and node.text and len(node.text) > 100:
+            value = node.text.strip()
+        if not value:
+            continue
+        try:
+            image = decode_picture(value)
+        except Exception as exc:
+            errors.append(f"{name}: {exc}")
+            continue
+        lname = name.lower()
+        if lname == "dmdimage":
+            priority = 0
+        elif lname == "dmdoffimage":
+            priority = 1
+        elif "dmd" in lname:
+            priority = 2
+        elif lname == "backglassimage":
+            priority = 3
+        else:
+            priority = 4
+        found.append(PictureCandidate(name, image.width, image.height, image, priority))
+
+    if not found and (errors or not dmd_only):
+        detail = ("\n" + "\n".join(errors[:4])) if errors else ""
+        raise ValueError("No usable embedded image found in the B2S <Images> section." + detail)
+    return sorted(found, key=lambda i: (i.priority, -(i.width * i.height)))
+
+
+def validate_rect(rect: tuple[int, int, int, int], width: int, height: int) -> None:
+    x, y, w, h = rect
+    if not all(isinstance(v, int) for v in rect) or min(w, h) < MIN_SIDE:
+        raise ValueError(f"Use whole pixels and a rectangle at least {MIN_SIDE} × {MIN_SIDE} pixels.")
+    if x < 0 or y < 0 or x + w > width or y + h > height:
+        raise ValueError(f"DMD rectangle {rect} must fit inside the {width}x{height} artwork")
+
+
+def parse_rectangle_fields(values: tuple[str, str, str, str], width: int, height: int) -> tuple[int, int, int, int]:
+    """Validate four GUI input fields without leaking int('') errors to users."""
+    cleaned = tuple(value.strip() for value in values)
+    if any(not value for value in cleaned):
+        raise ValueError(
+            "No complete DMD rectangle has been selected.\n\n"
+            "Click and drag over the black scoring opening in the image preview "
+            "(the X, Y, W, H boxes will fill automatically).\n\n"
+            "Or enter all four coordinates and click 'Apply typed rectangle'."
+        )
+    try:
+        rect = tuple(int(value) for value in cleaned)
+    except ValueError as exc:
+        raise ValueError("X, Y, W, and H must be whole numbers (no blanks or letters).") from exc
+    validate_rect(rect, width, height)
+    return rect
+
+
+def nudge_rectangle(rect: tuple[int, int, int, int], dx: int, dy: int,
+                    image_width: int, image_height: int) -> tuple[int, int, int, int]:
+    """Move a rectangle in ORIGINAL image pixels; never go outside the artwork."""
+    validate_rect(rect, image_width, image_height)
+    x, y, w, h = rect
+    return (max(0, min(image_width - w, x + dx)),
+            max(0, min(image_height - h, y + dy)), w, h)
+
+
+def resize_rectangle(rect, dw, dh, image_width, image_height):
+    """Adjust the right and bottom edges, leaving the origin fixed."""
+    validate_rect(rect, image_width, image_height)
+    x, y, w, h = rect
+    return (x, y, max(MIN_SIDE, min(image_width - x, w + dw)),
+            max(MIN_SIDE, min(image_height - y, h + dh)))
+
+
+@dataclass(frozen=True)
+class Detection:
+    rect: tuple[int, int, int, int]
+    score: float
+    density: float
+    threshold: int
+
+
+def _overlap_ratio(first: tuple[int, int, int, int],
+                   second: tuple[int, int, int, int]) -> float:
+    """Intersection-over-union of two candidate rectangles."""
+    ax, ay, aw, ah = first
+    bx, by, bw, bh = second
+    intersection = max(0, min(ax + aw, bx + bw) - max(ax, bx)) * max(
+        0, min(ay + ah, by + bh) - max(ay, by))
+    union = aw * ah + bw * bh - intersection
+    return intersection / union if union else 0.0
+
+
+def _project_span(mask, start, end, center):
+    """Find the dark band through center across a cross-section of this mask.
+
+    Rows of the mask run along the axis being measured. Averaging across
+    the middle of the opposite axis ignores rounded corners and side art.
+    """
+    margin = (end - start) // 8
+    strip = mask.crop((start + margin, 0, end - margin, mask.height))
+    profile = strip.resize((1, strip.height), Image.Resampling.BOX).tobytes()
+    lo = hi = center
+    while lo > 0 and profile[lo - 1] >= 230:
+        lo -= 1
+    while hi < len(profile) and profile[hi] >= 230:
+        hi += 1
+    return lo, hi
+
+
+def _border_strength(mask, start, end, lo, hi):
+    """Measure the most continuous bright edge just outside each horizontal side."""
+    pad = max(2, round(mask.height * 0.018))
+    def edge(a, b):
+        strip = mask.crop((start, a, end, b))
+        return 1 - min(strip.resize((1, b - a), Image.Resampling.BOX).tobytes()) / 255
+    return edge(max(0, lo - pad), lo), edge(hi, min(mask.height, hi + pad))
+
+
+def detect_dmd_openings(image: Image.Image, limit: int = 5) -> list[Detection]:
+    """Find dark, framed horizontal panels even when they connect to dark art."""
+    width, height = image.size
+    if min(width, height) < 64 or limit < 1:
+        return []
+    scale = min(1, 640 / max(width, height))
+    sw, sh = max(1, round(width * scale)), max(1, round(height * scale))
+    if min(sw, sh) < 16:
+        return []
+    small = image.resize((sw, sh), Image.Resampling.BOX)
+    if "A" in small.getbands():
+        small = Image.alpha_composite(Image.new("RGBA", small.size, "white"), small.convert("RGBA"))
+    r, g, b = small.convert("RGB").split()
+    # Use the brightest channel so saturated artwork isn't mistaken for black.
+    level = ImageChops.lighter(ImageChops.lighter(r, g), b).filter(ImageFilter.MedianFilter(3))
+    candidates = []
+    min_width = max(8, round(sw * 0.14))
+    min_height = max(4, round(sh * 0.04))
+    for threshold in (8, 24, 48, 76):
+        mask = level.point([255 if v <= threshold else 0 for v in range(256)])
+        transposed = mask.transpose(Image.Transpose.TRANSPOSE)
+        seen = set()
+        # Start from long horizontal runs, then intersect orthogonal projections.
+        # One dark connection to the frame can no longer swallow the opening.
+        for row in range(1, sh - 1, max(1, min_height // 3)):
+            line = mask.crop((0, row, sw, row + 1)).tobytes()
+            for run in re.finditer(rb"\xff+", line):
+                left, right = run.span()
+                if right - left < min_width:
+                    continue
+                top, bottom = _project_span(mask, left, right, row)
+                if bottom - top < min_height:
+                    continue
+                left, right = _project_span(transposed, top, bottom, (left + right) // 2)
+                if right - left < min_width:
+                    continue
+                top, bottom = _project_span(mask, left, right, row)
+                box = left, top, right, bottom
+                if box in seen or left == 0 or top == 0 or right == sw or bottom == sh:
+                    continue
+                seen.add(box)
+                w, h = right - left, bottom - top
+                if h < min_height or not 1.35 <= w / h <= 12:
+                    continue
+                area = w * h / (sw * sh)
+                if not 0.008 <= area <= 0.8:
+                    continue
+                dark_pixels = mask.crop(box).histogram()[255]
+                density = dark_pixels / (w * h)
+                if density < 0.94:
+                    continue
+                values = level.crop(box).histogram()
+                mean = sum(i * count for i, count in enumerate(values)) / (w * h)
+                if mean > 60 or sum(values[:int(mean) + 17]) < 0.91 * w * h:
+                    continue
+                # A tiny brightness change can cross a threshold without a visible frame.
+                cutoff = max(threshold, round(mean) + 15)
+                if cutoff == threshold:
+                    border, across = mask, transposed
+                else:
+                    border = level.point([255 if v <= cutoff else 0 for v in range(256)])
+                    across = border.transpose(Image.Transpose.TRANSPOSE)
+                edges = (*_border_strength(border, left, right, top, bottom),
+                         *_border_strength(across, top, bottom, left, right))
+                frame = sum(edges) / 4
+                if frame < 0.62 or min(edges) < 0.18:
+                    continue
+                shape = min(w / (4 * h), (4 * h) / w)
+                center = 1 - abs(left + right - sw) / sw
+                score = (0.31 * frame + 0.14 * density + 0.18 * (1 - mean / 80)
+                         + 0.16 * min(1, (area / 0.24) ** 0.5) + 0.13 * shape + 0.08 * center)
+                if score < 0.72:
+                    continue
+                x, y = round(left * width / sw), round(top * height / sh)
+                rw, rh = round(right * width / sw) - x, round(bottom * height / sh) - y
+                # Inset slightly if rounded corners or trim intrude into the bounds.
+                if w * h - dark_pixels > 4:
+                    inset = min(round(rh * 0.03), (rh - MIN_SIDE) // 2)
+                    x, y, rw, rh = x + inset, y + inset, rw - 2 * inset, rh - 2 * inset
+                rect = (x, y, rw, rh)
+                validate_rect(rect, width, height)
+                candidates.append(Detection(rect, score, density, threshold))
+
+    distinct = []
+    for candidate in sorted(candidates, key=lambda item: item.score, reverse=True):
+        if all(_overlap_ratio(candidate.rect, item.rect) < 0.65 for item in distinct):
+            distinct.append(candidate)
+            if len(distinct) == limit:
+                break
+    return distinct
+
+
+def suggest_png_name(source: Path) -> str:
+    """Keep the title and year, omitting common manufacturer tags."""
+    name = re.sub(r"\((?:Stern(?: Pinball)?|Williams|Bally|Gottlieb|Data East|Sega|"
+                  r"Midway|Zaccaria|Jersey Jack(?: Pinball)?)\s+((?:19|20)\d{2})\)",
+                  r" \1 ", source.stem, flags=re.IGNORECASE)
+    name = unicodedata.normalize("NFKD", name)
+    name = re.sub(r"[^\w\s]", "", name)
+    name = re.sub(r"[\s_]+", "_", name).strip("_") or "Table"
+    return name + "_FullDMD-Nixie.png"
+
+
+def validate_filename(name: str, suffix: str) -> None:
+    if (Path(name).name != name or not name.lower().endswith(suffix)
+            or not name[:-len(suffix)].strip(" .") or re.search(r'[<>:"/\\|?*\x00-\x1f]', name)
+            or re.match(r"(?i)^(?:con|prn|aux|nul|com\d|lpt\d) *\.", name)):
+        raise ValueError(f"Choose a simple {suffix} filename without a path.")
+    if suffix == ".png" and not re.fullmatch(r"[\w-]+\.[Pp][Nn][Gg]", name):
+        raise ValueError("Use letters, digits, underscores or hyphens for the PNG name. "
+                         "Spaces and quotes are not supported.")
+
+
+def render_layout(png_name: str, width: int, height: int,
+                  rect: tuple[int, int, int, int], style: str,
+                  display_id: int = 0, dots: tuple[int, int] = (128, 32)) -> str:
+    validate_rect(rect, width, height)
+    if style not in STYLES:
+        raise ValueError(f"Unsupported style selection: {style}")
+    if display_id < 0 or dots[0] < 1 or dots[1] < 1:
+        raise ValueError("Invalid PinMAME DMD display ID or dot dimensions")
+    x, y, w, h = rect
+    validate_filename(png_name, ".png")
+    # Build 7328 reads the entire Image value literally, including any quotes.
+    image_path = "./" + png_name
+    styles_section = (
+        "            # Style: Legacy VPX (unsupported in VPX 10.9 build 7328)\n"
+        "            # Uncomment one supported Style at a time.\n"
+        + "".join(
+            f"            {'' if candidate == style else '# '}Style: {candidate}\n"
+            for candidate in STYLES
+        )
+    )
+    return (
+        "- ScoreView\n"
+        f"    Width: {width}\n"
+        f"    Height: {height}\n"
+        "    Fit: Contain\n\n"
+        "    Visuals:\n"
+        "        - Picture:\n"
+        f"            Rect: [0,0,{width},{height}]\n"
+        f"            Image: {image_path}\n\n"
+        "        - DMD:\n"
+        f"            Rect: [{x},{y},{w},{h}]\n"
+        f"            Src: ctrl://PinMAME/display?id={display_id}\n"
+        f"{styles_section}"
+        f"            Size: [{dots[0]},{dots[1]}]\n"
+    )
+
+
+def suggest_nix_name(source: Path) -> str:
+    # Never substitute a versioned VPX stem for the original backglass name.
+    return source.stem + ".nix"
+
+
+def layout_notice(source: Path, filename: str, tables=None) -> str:
+    if tables is None:
+        tables = list(source.parent.glob("*.vpx"))
+    if not tables:
+        return ""
+    folder_layout = source.parent.name + ".nix"
+    exact = [p.with_suffix(".nix") for p in tables]
+    if filename.casefold() == folder_layout.casefold():
+        if len(tables) > 1:
+            return (f"This folder layout may affect {len(tables)} tables. "
+                    "Existing exact-name ScoreView layouts take precedence.")
+        if exact[0].is_file() and exact[0].name.casefold() != filename.casefold():
+            return f"An existing ScoreView section in {exact[0].name} takes precedence."
+    elif not any(p.name.casefold() == filename.casefold() for p in exact):
+        return "This layout matches neither the table nor its folder. VPX may not find it."
+    return ""
+
+
+def output_report(png: Path, nix: Path, backups: list[Path]) -> str:
+    lines = []
+    for path in (png, nix):
+        replaced = any(b.name.startswith(path.name + ".bak-") for b in backups)
+        lines.append(("Replaced " if replaced else "Created ") + path.name)
+    lines.extend("Backup " + b.name for b in backups)
+    return "\n".join(lines)
+
+
+def output_state(path):
+    """Track the precise set of outputs authorized for replacement."""
+    if path.is_symlink():
+        raise ValueError(f"Refusing linked output {path.name}")
+    try:
+        info = path.stat()
+    except FileNotFoundError:
+        return None
+    if not path.is_file() or info.st_nlink > 1:
+        raise ValueError(f"Choose an ordinary, unshared file for {path.name}")
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def file_digest(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(256 * 1024), b""):
+            digest.update(chunk)
+    return digest.digest()
+
+
+def verified_backup(path, stamp):
+    backup = path.with_name(path.name + ".bak-" + stamp)
+    with path.open("rb") as old, backup.open("xb") as copy:
+        try:
+            shutil.copyfileobj(old, copy)
+            copy.flush()
+            os.fsync(copy.fileno())
+        except Exception:
+            copy.close()
+            backup.unlink(missing_ok=True)
+            raise
+    if file_digest(path) != file_digest(backup):
+        backup.unlink()
+        raise OSError(f"Backup verification failed for {path.name}. No outputs written.")
+    shutil.copystat(path, backup)
+    return backup
+
+
+def stage_file(path, blob):
+    fd, tmp = tempfile.mkstemp(prefix=".b2s_to_nixie_", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(blob)
+            stream.flush()
+            os.fsync(stream.fileno())
+        return Path(tmp)
+    except Exception:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+
+
+def install_file(tmp, path, expected):
+    if output_state(path) != expected:
+        raise FileExistsError(f"{path.name} changed. Review the outputs again.")
+    if expected is not None:
+        os.replace(tmp, path)
+    elif os.name == "nt":
+        os.rename(tmp, path)  # Windows fails if another process created the file.
+    else:
+        os.link(tmp, path)
+
+
+def save_outputs(picture: PictureCandidate, source: Path,
+                 rect: tuple[int, int, int, int], style: str,
+                 nix_filename: str, display_id: int, dots: tuple[int, int],
+                 png_filename: str, backup_existing: bool = False, *,
+                 expected_states=None) -> tuple[Path, Path, list[Path]]:
+    validate_filename(nix_filename, ".nix")
+    validate_filename(png_filename, ".png")
+    paths = (source.parent / png_filename, source.parent / nix_filename)
+    if source.resolve() in (p.resolve() for p in paths):
+        raise ValueError("Cannot overwrite the original B2S file")
+    layout = render_layout(png_filename, picture.width, picture.height,
+                           rect, style, display_id, dots)
+    states = tuple(output_state(p) for p in paths)
+    if expected_states is not None and states != expected_states:
+        raise FileExistsError("Outputs changed since preview. Scan again.")
+    existing = [p for p, state in zip(paths, states) if state is not None]
+    if existing and not backup_existing:
+        raise FileExistsError("Outputs already exist: " + ", ".join(str(p) for p in existing))
+
+    with BytesIO() as buffer:
+        picture.image.save(buffer, format="PNG")
+        png_bytes = buffer.getvalue()
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    backups = {p: verified_backup(p, stamp) for p in existing}
+    staged = []
+    try:
+        for path, data in zip(paths, (png_bytes, layout.encode("utf-8"))):
+            staged.append(stage_file(path, data))
+        if tuple(output_state(p) for p in paths) != states:
+            raise FileExistsError("Outputs changed while saving. Review the files again.")
+        install_file(staged[0], paths[0], states[0])
+        try:
+            install_file(staged[1], paths[1], states[1])
+        except Exception:
+            # Undo only our own PNG if the second install failed.
+            if file_digest(paths[0]) == hashlib.sha256(png_bytes).digest():
+                if paths[0] in backups:
+                    staged.append(stage_file(paths[0], backups[paths[0]].read_bytes()))
+                    os.replace(staged[-1], paths[0])
+                else:
+                    paths[0].unlink()
+            raise
+    finally:
+        for tmp in staged:
+            tmp.unlink(missing_ok=True)
+    return paths[0], paths[1], list(backups.values())
+
+
+@dataclass(frozen=True)
+class BatchItem:
+    source: Path
+    status: str = "Skipped"
+    reason: str = ""
+    artwork: str = "None"
+    best: Detection | None = None
+    openings: int = 0
+    states: tuple = ()
+    fingerprint: bytes = b""
+
+    @property
+    def names(self):
+        return suggest_png_name(self.source), suggest_nix_name(self.source)
+
+    @property
+    def existing(self):
+        if not self.states:
+            return "Unchecked"
+        return " + ".join(label for label, state in zip(("PNG", ".nix"), self.states)
+                          if state is not None) or "None"
+
+    @property
+    def detection(self):
+        if not self.best:
+            return "No opening" if self.artwork != "None" else "—"
+        return f"{self.openings} found · {self.best.score:.0%} · " + ", ".join(map(str, self.best.rect))
+
+    def preview(self, allow_replace=False):
+        if self.status == "Ready" and any(self.states) and not allow_replace:
+            return replace(self, status="Skipped", reason="Output exists. Replacement is off.")
+        return self
+
+
+def inspect_batch(source, tables=None):
+    """Return lightweight preview data and a transient image for generation."""
+    item = BatchItem(source)
+    try:
+        png, nix = item.names
+        validate_filename(png, ".png")
+        validate_filename(nix, ".nix")
+        states = tuple(output_state(source.parent / n) for n in item.names)
+        item = replace(item, states=states)
+        if source.is_symlink() or source.suffix.lower() != ".directb2s":
+            raise ValueError("Not a regular .directb2s file.")
+        tags = []
+        digest = hashlib.sha256()
+        pics = picture_candidates(source, dmd_only=True, digest=digest, tags=tags)
+        if not pics:
+            return replace(item, reason="No embedded DMD artwork."), None
+        # Preserve the best suggestion even for rows held for manual review.
+        choices = [(p, detect_dmd_openings(p.image)) for p in pics]
+        pic, hits = max(choices, key=lambda pair: pair[1][0].score if pair[1] else -1)
+        best = hits[0] if hits else None
+        item = replace(item, artwork=pic.description, best=best, openings=len(hits),
+                       fingerprint=digest.digest())
+        reasons = []
+        if len(tags) != 1:
+            reasons.append(f"{len(tags)} DMD image fields. Choose artwork manually.")
+        if pic.element_name.lower() not in ("dmdimage", "dmdoffimage"):
+            reasons.append("Unrecognized DMD image type.")
+        if pic.width < 320 or pic.height < 180 or not 1.25 <= pic.width / pic.height <= 2.4:
+            reasons.append("Unusual FullDMD dimensions.")
+        if not best:
+            reasons.append("No convincing opening. Draw it manually.")
+        else:
+            validate_rect(best.rect, pic.width, pic.height)
+            if len(hits) > 1:
+                reasons.append("Multiple plausible openings.")
+            if best.score < BATCH_MIN_SCORE:
+                reasons.append("Low detection confidence.")
+        notice = layout_notice(source, nix, tables)
+        if notice:
+            reasons.append(notice)
+        if reasons:
+            return replace(item, status="Needs Review", reason=" ".join(reasons)), None
+        return replace(item, status="Ready"), pic
+    except Exception as exc:
+        return replace(item, status="Skipped", reason=f"Cannot inspect: {exc}"), None
+
+
+def discover_sources(folders, recursive, cancel, table_index):
+    """Visit overlapping roots and hard-linked files once. Never follow nested links."""
+    pending = list(reversed(folders))
+    seen = set()
+    while pending and not cancel.is_set():
+        path = Path(pending.pop())
+        try:
+            path = path.resolve(strict=True)
+            info = path.stat()
+            key = (info.st_dev, info.st_ino) if info.st_ino else path
+            if key in seen:
+                continue
+            seen.add(key)
+            if path.is_dir():
+                children = []
+                table_index[path] = []
+                with os.scandir(path) as entries:
+                    for entry in entries:
+                        if cancel.is_set():
+                            return
+                        try:
+                            if entry.name.lower().endswith(".vpx"):
+                                table_index[path].append(Path(entry.path))
+                            if entry.is_symlink() or getattr(entry, "is_junction", lambda: False)():
+                                continue
+                            if entry.is_dir(follow_symlinks=False):
+                                if recursive:
+                                    children.append(Path(entry.path))
+                            elif entry.name.lower().endswith(".directb2s") and entry.is_file(follow_symlinks=False):
+                                children.append(Path(entry.path))
+                        except OSError as exc:
+                            yield Path(entry.path), str(exc)
+                pending.extend(sorted(children, key=lambda p: str(p).casefold(), reverse=True))
+            elif path.suffix.lower() == ".directb2s":
+                yield path, ""
+        except (OSError, RuntimeError) as exc:
+            yield path, str(exc)
+
+
+def scan_batch(folders, recursive, cancel, progress):
+    rows = []
+    owners = {}
+    # Reuse each directory listing for all layout name checks in that folder.
+    table_index = {}
+    for source, error in discover_sources(folders, recursive, cancel, table_index):
+        if cancel.is_set():
+            break
+        progress(f"Inspecting {len(rows)+1}  ·  {source.name}")
+        if error:
+            rows.append(BatchItem(source, reason=f"Cannot access: {error}"))
+            continue
+        row = inspect_batch(source, table_index.get(source.parent))[0]
+        for name in row.names:
+            key = str(source.parent / name).casefold()
+            owners.setdefault(key, []).append(len(rows))
+        rows.append(row)
+    for indexes in owners.values():
+        if len(indexes) > 1:
+            for i in indexes:
+                if rows[i].status in ("Ready", "Needs Review"):
+                    rows[i] = replace(rows[i], status="Needs Review",
+                                      reason="Output name shared by multiple B2S files.")
+    return rows
+
+
+def generate_batch(rows, allow_replace, style, display_id, dots, cancel, progress):
+    # Snapshot options once. Uncertain or incomplete previews never reach save_outputs.
+    results = []
+    for index, original in enumerate(rows):
+        row = original.preview(allow_replace)
+        if row.status != "Ready":
+            results.append(row)
+            continue
+        if cancel.is_set():
+            results.append(replace(row, status="Skipped", reason="Cancelled before generation."))
+            continue
+        progress(f"Generating {index+1}/{len(rows)}  ·  {row.source.name}")
+        try:
+            current, pic = inspect_batch(row.source)
+            if current != row or pic is None or row.best is None:
+                results.append(replace(row, status="Needs Review",
+                                       reason="Source, outputs or layout changed. Scan again."))
+                continue
+            png, nix = row.names
+            out = save_outputs(pic, row.source, row.best.rect, style, nix, display_id, dots, png,
+                               backup_existing=allow_replace, expected_states=row.states)
+            results.append(replace(row, status="Generated", reason=output_report(*out).replace("\n", " · "),
+                                   states=tuple(output_state(p) for p in out[:2])))
+        except Exception as exc:
+            results.append(replace(row, status="Failed", reason=str(exc)))
+        finally:
+            pic = None
+    return results
+
+
+def batch_summary(rows, generated=False):
+    order = ("Generated" if generated else "Ready", "Skipped", "Failed", "Needs Review")
+    return "     ".join(f"{name} {sum(r.status == name for r in rows)}" for name in order)
+
+
+def create_app(initial_file: Path | None = None):
+    import tkinter as tk
+    from tkinter import filedialog, ttk, messagebox, font
+
+    class BatchWindow:
+        def __init__(self, app):
+            self.app = app
+            win = self.window = tk.Toplevel(app.root)
+            win.title("Batch Processing")
+            win.minsize(800, 480)
+            win.geometry(f"{min(1250, win.winfo_screenwidth()-50)}x"
+                         f"{min(720, win.winfo_screenheight()-100)}")
+            win.protocol("WM_DELETE_WINDOW", self.close)
+            self.rows = []
+            self.busy = self.finished = False
+            self.folders = []
+            self.recursive = tk.BooleanVar(value=False)
+            self.replace = tk.BooleanVar(value=False)
+            self.summary = tk.StringVar(value="Add one or more folders, then scan. Scanning is read-only.")
+            self.detail = tk.StringVar()
+            self.cancel = threading.Event()
+            self.messages = queue.Queue()
+
+            bottom = ttk.Frame(win, padding=8)
+            bottom.pack(side="bottom", fill="x")
+            self.generate_button = ttk.Button(bottom, text="Generate Ready Items", command=self.generate)
+            self.generate_button.pack(side="right", padx=4, ipady=4)
+            self.cancel_button = ttk.Button(bottom, text="Cancel", command=self.stop)
+            self.cancel_button.pack(side="right", padx=4)
+            self.edit_button = ttk.Button(bottom, text="Open in Editor", command=self.edit)
+            self.edit_button.pack(side="left")
+            self.replace_check = ttk.Checkbutton(bottom, text="Replace existing outputs with backups",
+                                                 variable=self.replace, command=self.refresh)
+            self.replace_check.pack(side="left", padx=10)
+
+            top = ttk.Frame(win, padding=(10, 8))
+            top.pack(fill="x")
+            self.add_button = ttk.Button(top, text="Add Folder...", command=self.choose)
+            self.add_button.pack(side="left")
+            self.remove_button = ttk.Button(top, text="Remove", command=self.remove)
+            self.remove_button.pack(side="left", padx=5)
+            self.sub_check = ttk.Checkbutton(top, text="Include subfolders", variable=self.recursive,
+                                            command=self.invalidate)
+            self.sub_check.pack(side="left", padx=6)
+            self.scan_button = ttk.Button(top, text="Scan", command=self.scan)
+            self.scan_button.pack(side="right")
+            box = ttk.Frame(win, padding=(10, 0))
+            box.pack(fill="x")
+            self.folder_list = tk.Listbox(box, height=3, selectmode="extended", exportselection=False,
+                                          font="TkDefaultFont")
+            scroll = ttk.Scrollbar(box, command=self.folder_list.yview)
+            scroll.pack(side="right", fill="y")
+            self.folder_list.configure(yscrollcommand=scroll.set)
+            self.folder_list.pack(fill="x", expand=True)
+
+            settings = ttk.Frame(win, padding=(10, 7))
+            settings.pack(fill="x")
+            ttk.Label(settings, text="Style").pack(side="left")
+            self.style = ttk.Combobox(settings, values=STYLES, state="readonly",
+                                      textvariable=app.style, width=16)
+            self.style.pack(side="left", padx=6)
+            self.entries = []
+            for label, var in (("Display ID", app.dmd_id), ("Dots", app.dots_x), ("×", app.dots_y)):
+                ttk.Label(settings, text=label).pack(side="left", padx=(6, 2))
+                entry = ttk.Entry(settings, textvariable=var, width=5)
+                entry.pack(side="left")
+                self.entries.append(entry)
+            ttk.Label(win, textvariable=self.summary, foreground="#135f45").pack(fill="x", padx=10, pady=3)
+            details = ttk.Frame(win, padding=(10, 2))
+            details.pack(side="bottom", fill="x")
+            self.detail_text = tk.Text(details, font="TkDefaultFont", wrap="word", height=3,
+                                       relief="flat", state="disabled", padx=3, pady=2)
+            scrollbar = ttk.Scrollbar(details, command=self.detail_text.yview)
+            scrollbar.pack(side="right", fill="y")
+            self.detail_text.configure(yscrollcommand=scrollbar.set)
+            self.detail_text.pack(fill="x")
+            self.detail.trace_add("write", self.update_detail)
+
+            table = ttk.Frame(win, padding=(10, 3))
+            table.pack(fill="both", expand=True)
+            columns = (("Status", 110), ("Table / B2S", 240), ("FullDMD", 175),
+                       ("Opening · score · X, Y, W, H", 240), ("Existing", 100),
+                       ("Reason / result", 310), ("PNG", 270), ("Layout", 270))
+            self.tree = ttk.Treeview(table, columns=[c for c, _ in columns], show="headings",
+                                     selectmode="browse")
+            unit = max(1, font.nametofont("TkDefaultFont").measure("0") / 8)
+            for col, width in columns:
+                self.tree.heading(col, text=col, anchor="w")
+                self.tree.column(col, width=round(width*unit), stretch=False)
+            yscroll = ttk.Scrollbar(table, command=self.tree.yview)
+            xscroll = ttk.Scrollbar(table, orient="horizontal", command=self.tree.xview)
+            self.tree.configure(xscrollcommand=xscroll.set, yscrollcommand=yscroll.set)
+            yscroll.pack(side="right", fill="y")
+            xscroll.pack(side="bottom", fill="x")
+            self.tree.pack(fill="both", expand=True)
+            self.tree.bind("<<TreeviewSelect>>", self.select)
+            self.tree.bind("<Double-1>", lambda event: self.edit() if self.tree.identify_row(event.y) else None)
+            self.tree.bind("<Return>", lambda event: self.edit())
+            self.controls()
+
+        def controls(self):
+            def enable(control, condition=True):
+                control.state(["!disabled"] if condition and not self.busy else ["disabled"])
+            for control in (self.add_button, self.sub_check, self.style, *self.entries):
+                enable(control)
+            for control in (self.remove_button, self.scan_button):
+                enable(control, bool(self.folders))
+            enable(self.replace_check, bool(self.rows) and not self.finished)
+            enable(self.edit_button, bool(self.tree.selection()))
+            enable(self.generate_button, not self.finished and any(
+                r.preview(self.replace.get()).status == "Ready" for r in self.rows))
+            self.cancel_button.state(["!disabled"] if self.busy else ["disabled"])
+
+        def invalidate(self):
+            self.rows = []
+            self.finished = False
+            self.replace.set(False)
+            self.refresh()
+            self.summary.set("Scan to preview the selected folders. Nothing will be written.")
+
+        def choose(self):
+            folder = filedialog.askdirectory(parent=self.window, title="Add a table folder or Tables folder",
+                                             mustexist=True)
+            if folder:
+                path = Path(folder).resolve()
+                if path not in self.folders:
+                    self.folders.append(path)
+                    self.folder_list.insert("end", str(path))
+                    self.folder_list.see("end")
+                    self.invalidate()
+
+        def remove(self):
+            for index in reversed(self.folder_list.curselection()):
+                self.folders.pop(index)
+                self.folder_list.delete(index)
+            self.invalidate()
+
+        def refresh(self):
+            selected = self.tree.selection()
+            self.tree.delete(*self.tree.get_children())
+            self.detail.set("")
+            visible = [r.preview(self.replace.get()) for r in self.rows]
+            for i, row in enumerate(visible):
+                self.tree.insert("", "end", iid=str(i), values=(row.status, row.source.name,
+                                 row.artwork, row.detection, row.existing, row.reason, *row.names))
+            if selected and self.tree.exists(selected[0]):
+                self.tree.selection_set(selected[0])
+                self.tree.see(selected[0])
+            self.summary.set(batch_summary(visible, self.finished))
+            self.controls()
+
+        def update_detail(self, *_):
+            self.detail_text.configure(state="normal")
+            self.detail_text.delete("1.0", "end")
+            self.detail_text.insert("1.0", self.detail.get())
+            self.detail_text.configure(state="disabled")
+
+        def select(self, event=None):
+            sel = self.tree.selection()
+            if sel:
+                row = self.rows[int(sel[0])].preview(self.replace.get())
+                self.detail.set(f"{row.source}\n{'   ·   '.join(row.names)}\n{row.reason}")
+            else:
+                self.detail.set("")
+            self.edit_button.state(["!disabled"] if sel and not self.busy else ["disabled"])
+
+        def edit(self):
+            if self.busy or not self.tree.selection():
+                return
+            index = int(self.tree.selection()[0])
+            row = self.rows[index]
+            if not self.app.load_file(row.source):
+                return
+            if row.status == "Ready":
+                self.rows[index] = replace(row, status="Needs Review", reason="Opened for manual editing.")
+                self.refresh()
+            self.window.grab_release()
+            self.window.withdraw()
+            self.app.root.lift()
+            self.app.canvas.focus_set()
+
+        def scan(self):
+            if self.busy or not self.folders:
+                return
+            self.invalidate()
+            self.run(scan_batch, tuple(self.folders), self.recursive.get())
+
+        def generate(self):
+            if self.busy or self.finished:
+                return
+            allow = self.replace.get()
+            ready = [r for r in self.rows if r.preview(allow).status == "Ready"]
+            if not ready:
+                return
+            try:
+                style = self.app.style.get()
+                display_id = int(self.app.dmd_id.get())
+                dots = (int(self.app.dots_x.get()), int(self.app.dots_y.get()))
+                if style not in STYLES or display_id < 0 or min(dots) < 1:
+                    raise ValueError
+            except ValueError:
+                messagebox.showwarning("Check settings", "Choose a supported style, a nonnegative display ID "
+                                       "and positive dot dimensions.", parent=self.window)
+                return
+            count = sum(state is not None for row in ready for state in row.states)
+            prompt = (f"Generate {len(ready)} ready table(s) beside the source files?\n\n"
+                      f"{style} · PinMAME display {display_id} · {dots[0]} × {dots[1]} dots\n\n")
+            if count:
+                prompt += (f"Replace {count} existing file(s) listed in the preview? "
+                           "Each will be backed up and verified before replacement.")
+            else:
+                prompt += "No existing files will be replaced."
+            if messagebox.askyesno("Confirm batch generation", prompt, parent=self.window, default="no"):
+                self.run(generate_batch, tuple(self.rows), allow, style, display_id, dots)
+
+        def run(self, operation, *args):
+            self.busy = True
+            self.cancel.clear()
+            self.controls()
+            self.summary.set("Starting…")
+            # Only plain data crosses this boundary. Tk stays on the main thread.
+            messages, cancel = self.messages, self.cancel
+            def worker():
+                try:
+                    result = operation(*args, cancel, lambda msg: messages.put(("progress", msg)))
+                    messages.put(("done", result))
+                except Exception as exc:
+                    messages.put(("error", str(exc)))
+            threading.Thread(target=worker, daemon=False).start()
+            self.window.after(40, self.poll, operation is generate_batch)
+
+        def poll(self, generating):
+            while True:
+                try:
+                    kind, value = self.messages.get_nowait()
+                except queue.Empty:
+                    self.window.after(60, self.poll, generating)
+                    return
+                if kind == "progress":
+                    if not self.cancel.is_set():
+                        self.summary.set(value)
+                    continue
+                self.busy = False
+                cancelled = self.cancel.is_set()
+                self.finished = generating or cancelled or kind == "error"
+                self.replace.set(False)
+                self.rows = value if kind == "done" else []
+                if cancelled and not generating:
+                    # A partial scan cannot rule out collisions in the remaining folders.
+                    self.rows = [replace(r, status="Skipped", reason="Incomplete scan. Scan again.")
+                                 if r.status == "Ready" else r for r in self.rows]
+                self.refresh()
+                if kind == "error":
+                    self.summary.set("Batch stopped. " + value)
+                elif cancelled:
+                    self.summary.set("Cancelled.   " + self.summary.get())
+                if generating and kind == "done":
+                    messagebox.showinfo("Batch results", self.summary.get(), parent=self.window)
+                return
+
+        def stop(self):
+            self.cancel.set()
+            self.cancel_button.state(["disabled"])
+            self.summary.set("Cancelling after the current file…")
+
+        def close(self):
+            if self.busy:
+                self.stop()
+            else:
+                self.window.grab_release()
+                self.window.withdraw()
+
+    class App:
+        def __init__(self):
+            self.root = tk.Tk()
+            self.root.title("B2S to Nixie - FullDMD Layout Builder 1.1.0")
+            self.root.minsize(800, 480)
+            self.root.geometry(f"{min(1160, self.root.winfo_screenwidth() - 50)}x"
+                               f"{min(790, self.root.winfo_screenheight() - 110)}")
+            self.source: Path | None = None
+            self.pictures: list[PictureCandidate] = []
+            self.current: PictureCandidate | None = None
+            self.rect: tuple[int, int, int, int] | None = None
+            self.detections: list[Detection] = []
+            self.detection_index = 0
+            self.drag_start: tuple[int, int] | None = None
+            self.preview_bounds = (0, 0, 1, 1)
+            self.pending_redraw = None
+            self.preview_img = None
+            self.style = tk.StringVar(value="Neon Plasma")
+            self.source_choice = tk.StringVar()
+            self.nix_name = tk.StringVar()
+            self.png_name = tk.StringVar()
+            self.dmd_id = tk.StringVar(value="0")
+            self.dots_x = tk.StringVar(value="128")
+            self.dots_y = tk.StringVar(value="32")
+            self.x = tk.StringVar(value="")
+            self.y = tk.StringVar(value="")
+            self.w = tk.StringVar(value="")
+            self.h = tk.StringVar(value="")
+            self.lock_ratio = tk.BooleanVar(value=True)
+            self.status = tk.StringVar(value="Open a .directb2s file to begin. Source B2S is never changed.")
+
+            toolbar = ttk.Frame(self.root, padding=8)
+            toolbar.pack(side="top", fill="x")
+            ttk.Button(toolbar, text="Open .directb2s...", command=self.open_dialog).pack(side="left")
+            self.batch = None
+            self.batch_button = ttk.Button(toolbar, text="Batch Processing", command=self.open_batch)
+            self.batch_button.pack(side="right", padx=(6, 0))
+            self.root.protocol("WM_DELETE_WINDOW", self.close)
+            self.file_label = ttk.Label(toolbar, text="No file selected", padding=(10, 0))
+            self.file_label.pack(side="left", fill="x", expand=True)
+
+            # Reserve the action bar BEFORE the expandable body is packed.
+            # This prevents the Generate button from being clipped at 100%+
+            # Windows display scaling or on shorter laptop displays.
+            footer = ttk.Frame(self.root, padding=(10, 7, 10, 8))
+            footer.pack(side="bottom", fill="x")
+            self.generate_button = ttk.Button(footer, text="Generate PNG + .nix", command=self.generate)
+            self.generate_button.pack(side="right", padx=(12, 0), ipadx=12, ipady=5)
+            status_label = ttk.Label(footer, textvariable=self.status, anchor="w",
+                                     justify="left", wraplength=520)
+            status_label.pack(side="left", fill="x", expand=True)
+            status_label.bind("<Configure>", lambda event: status_label.configure(
+                wraplength=max(150, event.width - 6)))
+
+            body = ttk.Frame(self.root, padding=(8, 2, 8, 4))
+            body.pack(side="top", fill="both", expand=True)
+            # Pack the fixed-width settings sidebar FIRST. If the large image
+            # canvas gets packed first, Tk can compress the sidebar and clip
+            # button labels on 920-1100px-wide screens.
+            side_width = max(336, font.nametofont("TkDefaultFont").measure(
+                "Auto-detect DMD    Next candidate") + 102)
+            side_holder = ttk.Frame(body, width=side_width, padding=(10, 2, 0, 2))
+            side_holder.pack(side="right", fill="y")
+            side_holder.pack_propagate(False)
+            self.preview_panel = ttk.LabelFrame(body, text="FullDMD preview — drag over scoring opening", padding=5)
+            self.preview_panel.pack(side="left", fill="both", expand=True)
+            self.canvas = tk.Canvas(self.preview_panel, background="#222222", highlightthickness=0,
+                                    cursor="crosshair", width=520, height=420)
+            self.canvas.pack(fill="both", expand=True)
+            self.canvas.bind("<ButtonPress-1>", self.start_drag)
+            self.canvas.bind("<B1-Motion>", self.move_drag)
+            self.canvas.bind("<ButtonRelease-1>", self.finish_drag)
+            self.canvas.bind("<Configure>", self.schedule_redraw)
+            # Bind to the full app so keyboard nudge also works after using
+            # Auto-detect. Never steal arrow keys from text fields or combos.
+            for key in ("Left", "Right", "Up", "Down"):
+                for modifier in ("", "Shift-", "Control-", "Control-Shift-"):
+                    self.root.bind(f"<{modifier}{key}>", self.nudge_from_key)
+
+            # Side controls scroll instead of vanishing below the window. The
+            # Generate action itself stays outside this scroller in the footer.
+            side_scroll = ttk.Scrollbar(side_holder, orient="vertical")
+            side_scroll.pack(side="right", fill="y")
+            self.side_canvas = tk.Canvas(side_holder, highlightthickness=0,
+                                         bd=0, width=310, yscrollcommand=side_scroll.set)
+            self.side_canvas.pack(side="left", fill="both", expand=True)
+            side_scroll.configure(command=self.side_canvas.yview)
+            side = ttk.Frame(self.side_canvas, padding=(2, 2, 4, 5))
+            side_window = self.side_canvas.create_window((0, 0), anchor="nw", window=side)
+            side.bind("<Configure>", lambda event: self.side_canvas.configure(
+                scrollregion=self.side_canvas.bbox("all")))
+            self.side_canvas.bind("<Configure>", lambda event: self.side_canvas.itemconfigure(
+                side_window, width=event.width))
+
+            ttk.Label(side, text="Embedded image").pack(anchor="w")
+            self.source_menu = ttk.Combobox(side, textvariable=self.source_choice,
+                                            state="readonly", width=36)
+            self.source_menu.pack(fill="x", pady=(2, 7))
+            self.source_menu.bind("<<ComboboxSelected>>", self.select_image)
+
+            ttk.Label(side, text="Check the suggested opening or drag a new rectangle.",
+                      foreground="#135f45", justify="left", wraplength=side_width-58).pack(anchor="w", pady=(0, 9))
+            autodetect_buttons = ttk.Frame(side)
+            autodetect_buttons.pack(fill="x", pady=(0, 7))
+            ttk.Button(autodetect_buttons, text="Auto-detect DMD", command=self.auto_detect).pack(
+                side="left", fill="x", expand=True, padx=(0, 3))
+            self.next_button = ttk.Button(autodetect_buttons, text="Next candidate",
+                                          command=self.next_detection, state="disabled")
+            self.next_button.pack(side="left", fill="x", expand=True, padx=(3, 0))
+            ttk.Label(side, text="DMD rectangle (original pixels)").pack(anchor="w")
+            coords = ttk.Frame(side)
+            coords.pack(fill="x", pady=3)
+            for idx, (name, var) in enumerate((("X",self.x),("Y",self.y),("W",self.w),("H",self.h))):
+                ttk.Label(coords, text=name).grid(row=idx // 2, column=(idx % 2)*2, sticky="w", padx=2, pady=3)
+                ttk.Entry(coords, textvariable=var, width=10).grid(row=idx // 2, column=(idx % 2)*2+1, sticky="ew", padx=2)
+            coords.columnconfigure(1, weight=1)
+            coords.columnconfigure(3, weight=1)
+            ttk.Button(side, text="Apply typed rectangle", command=self.apply_rect).pack(fill="x", pady=(3, 6))
+            ttk.Checkbutton(side, text="Lock drag selection to 4:1", variable=self.lock_ratio).pack(anchor="w")
+            ttk.Label(side, text="Arrows move • Ctrl + arrows resize\nAdd Shift for 10 px instead of 1 px.",
+                      foreground="#135f45", justify="left", wraplength=side_width-50).pack(anchor="w", pady=(6, 0))
+            ttk.Label(side, text="Nixie DMD style").pack(anchor="w", pady=(12,2))
+            ttk.Combobox(side, textvariable=self.style, state="readonly", values=STYLES).pack(fill="x")
+
+            ttk.Label(side, text="PinMAME display ID / dot matrix", padding=(0, 10, 0, 0)).pack(anchor="w")
+            vals = ttk.Frame(side)
+            vals.pack(fill="x", pady=2)
+            for label, var in (("ID",self.dmd_id),("Width",self.dots_x),("Height",self.dots_y)):
+                cell = ttk.Frame(vals)
+                cell.pack(side="left", fill="x", expand=True, padx=2)
+                ttk.Label(cell,text=label).pack(anchor="w")
+                ttk.Entry(cell, textvariable=var, width=7).pack(fill="x")
+
+            ttk.Separator(side).pack(fill="x", pady=14)
+            ttk.Label(side, text="Generated file names (beside B2S)").pack(anchor="w")
+            ttk.Label(side, text="PNG artwork:").pack(anchor="w", pady=(6,2))
+            ttk.Entry(side, textvariable=self.png_name).pack(fill="x")
+            ttk.Label(side, text="Nixie layout:").pack(anchor="w", pady=(6,2))
+            ttk.Entry(side, textvariable=self.nix_name).pack(fill="x")
+            ttk.Label(side, text="If files already exist, backups are made\nbefore they are replaced.",
+                      justify="left", foreground="#555555").pack(anchor="w", pady=(9, 0))
+            self.root.bind("<MouseWheel>", self.scroll_settings)
+
+            if initial_file:
+                self.root.after(50, lambda: self.load_file(initial_file))
+
+        def open_batch(self):
+            if self.batch is None:
+                self.batch = BatchWindow(self)
+            self.batch.window.deiconify()
+            self.batch.window.lift()
+            self.batch.window.grab_set()
+
+        def close(self):
+            if self.batch and self.batch.busy:
+                self.batch.stop()
+                return
+            self.root.destroy()
+
+        def scroll_settings(self, event):
+            if str(event.widget).startswith(str(self.side_canvas)) and event.widget.winfo_class() != "TCombobox":
+                self.side_canvas.yview_scroll(-1 if event.delta > 0 else 1, "units")
+
+        def open_dialog(self):
+            filename = filedialog.askopenfilename(title="Choose B2S backglass",
+                       filetypes=[("B2S backglass", "*.directb2s"), ("All files", "*.*")])
+            if filename:
+                self.load_file(Path(filename))
+
+        def load_file(self, source: Path):
+            try:
+                if not source.is_file():
+                    raise FileNotFoundError(str(source))
+                pics = picture_candidates(source)
+            except Exception as exc:
+                messagebox.showerror("Cannot open B2S", str(exc), parent=self.batch.window
+                                     if self.batch and self.batch.window.winfo_viewable() else self.root)
+                return
+            self.source = source
+            self.pictures = pics
+            self.file_label.configure(text=str(source))
+            descriptions = [pic.description for pic in pics]
+            self.source_menu["values"] = [
+                f"{desc}  [image {i}]" if descriptions.count(desc) > 1 else desc
+                for i, desc in enumerate(descriptions, 1)
+            ]
+            self.source_menu.current(0)
+            self.nix_name.set(suggest_nix_name(source))
+            self.png_name.set(suggest_png_name(source))
+            self.select_image()
+            return True
+
+        def select_image(self, _event=None):
+            idx = self.source_menu.current()
+            if idx < 0:
+                return
+            self.current = self.pictures[idx]
+            self.drag_start = None
+            self.rect = None
+            self.detections = []
+            self.detection_index = 0
+            self.next_button.configure(state="disabled")
+            for var in (self.x, self.y, self.w, self.h):
+                var.set("")
+            self.redraw()
+            # Automatically propose a location on every image selection, but
+            # never generate or save until the user explicitly chooses to.
+            self.auto_detect()
+
+        def set_rect(self, rect: tuple[int, int, int, int], message: str) -> None:
+            assert self.current is not None
+            validate_rect(rect, self.current.width, self.current.height)
+            self.rect = rect
+            for var, value in zip((self.x, self.y, self.w, self.h), rect):
+                var.set(str(value))
+            self.draw_box(rect)
+            self.status.set(message)
+            self.canvas.focus_set()
+
+        def auto_detect(self):
+            if self.current is None:
+                return
+            self.status.set("Scanning the embedded image for a dark DMD opening...")
+            self.root.update_idletasks()
+            try:
+                self.detections = detect_dmd_openings(self.current.image)
+            except (ValueError, OSError, MemoryError) as exc:
+                self.detections = []
+                self.next_button.configure(state="disabled")
+                self.status.set(f"Detection failed ({exc}). Draw the opening or enter coordinates.")
+                return
+            self.detection_index = 0
+            self.next_button.configure(
+                state="normal" if len(self.detections) > 1 else "disabled")
+            if not self.detections:
+                self.status.set("No convincing dark opening found. Draw it manually or enter X/Y/W/H. Nothing was saved.")
+                return
+            self.show_detection()
+
+        def show_detection(self):
+            if not self.detections:
+                return
+            found = self.detections[self.detection_index]
+            hint = "Check the selected backglass image." if "dmd" not in self.current.element_name.lower() else "Check the edges or redraw."
+            self.set_rect(found.rect, f"Candidate {self.detection_index + 1}/{len(self.detections)} "
+                          f"({found.density:.0%} dark). {hint}")
+
+        def next_detection(self):
+            if self.detections:
+                self.detection_index = (self.detection_index + 1) % len(self.detections)
+                self.show_detection()
+
+        def nudge_from_key(self, event):
+            if self.current is None or self.rect is None:
+                return
+            # Let entries, dropdowns and scales retain their regular keyboard
+            # navigation so arrows do not unexpectedly move the DMD selection.
+            if event.widget.winfo_class() in (
+                "Entry", "TEntry", "Text", "TCombobox", "Spinbox", "TSpinbox",
+                "Scale", "TScale", "Listbox", "Scrollbar", "TScrollbar",
+            ):
+                return
+            direction = {"Left":(-1,0), "Right":(1,0),
+                         "Up":(0,-1), "Down":(0,1)}.get(event.keysym)
+            if direction is None:
+                return
+            step = 10 if (event.state & 0x0001) else 1
+            dx, dy = direction
+            resize = bool(event.state & 0x0004)
+            change = resize_rectangle if resize else nudge_rectangle
+            adjusted = change(self.rect, dx * step, dy * step, self.current.width, self.current.height)
+            self.set_rect(adjusted, "Resizing from the top left." if resize else "Moving in original image pixels.")
+            return "break"
+
+        def schedule_redraw(self, _event):
+            if self.pending_redraw is not None:
+                self.root.after_cancel(self.pending_redraw)
+            self.pending_redraw = self.root.after_idle(self.redraw)
+
+        def redraw(self):
+            self.pending_redraw = None
+            if self.current is None:
+                return
+            img = self.current.image
+            cw, ch = self.canvas.winfo_width(), self.canvas.winfo_height()
+            scale = min(max(1, cw - 12) / img.width, max(1, ch - 12) / img.height)
+            sw, sh = max(1, round(img.width * scale)), max(1, round(img.height * scale))
+            ox, oy = (cw - sw) // 2, (ch - sh) // 2
+            self.preview_bounds = (ox, oy, sw, sh)
+            thumb = img.resize((sw, sh), Image.Resampling.LANCZOS)
+            self.preview_img = ImageTk.PhotoImage(thumb, master=self.root)
+            self.canvas.delete("all")
+            self.canvas.create_image(ox, oy, anchor="nw", image=self.preview_img, tags="art")
+            if self.rect:
+                self.draw_box(self.rect)
+
+        def draw_box(self, rect):
+            self.canvas.delete("selection")
+            x, y, w, h = rect
+            ox, oy, sw, sh = self.preview_bounds
+            sx, sy = sw / self.current.width, sh / self.current.height
+            x0, y0 = ox + x * sx, oy + y * sy
+            x1, y1 = ox + (x + w) * sx, oy + (y + h) * sy
+            self.canvas.create_rectangle(x0, y0, x1, y1, outline="#00ff88", width=2, tags="selection")
+            if x1 - x0 >= 190 and y1 - y0 >= 28:
+                self.canvas.create_text(x0+5, y0+5, anchor="nw", text=f"DMD  {x},{y}  {w}x{h}",
+                                        fill="white", font=("Segoe UI", 10, "bold"), tags="selection")
+
+        def clamp_pointer(self, event):
+            # Map the actual rounded bitmap edges back to source pixel boundaries.
+            ox, oy, sw, sh = self.preview_bounds
+            return (round(max(0, min(sw, event.x - ox)) * self.current.width / sw),
+                    round(max(0, min(sh, event.y - oy)) * self.current.height / sh))
+
+        def start_drag(self, event):
+            self.drag_start = None
+            if self.current:
+                self.canvas.focus_set()
+                ox, oy, sw, sh = self.preview_bounds
+                if ox <= event.x <= ox + sw and oy <= event.y <= oy + sh:
+                    self.drag_start = self.clamp_pointer(event)
+
+        def rect_from_pointer(self, event):
+            if self.current is None or self.drag_start is None:
+                return None
+            x, y = self.drag_start
+            x2, y2 = self.clamp_pointer(event)
+            w, h = abs(x2 - x), abs(y2 - y)
+            if self.lock_ratio.get():
+                h = min(h, w // 4)
+                w = 4 * h
+            if min(w, h) < MIN_SIDE:
+                return None
+            return (x if x2 >= x else x - w, y if y2 >= y else y - h, w, h)
+
+        def move_drag(self, event):
+            if self.drag_start is not None:
+                rect = self.rect_from_pointer(event) or self.rect
+                if rect:
+                    self.draw_box(rect)
+                else:
+                    self.canvas.delete("selection")
+
+        def finish_drag(self, event):
+            if self.drag_start is None:
+                return
+            rect = self.rect_from_pointer(event)
+            self.drag_start = None
+            if rect:
+                self.set_rect(rect, "Manual selection ready. Use arrows to move or Ctrl + arrows to resize.")
+            elif self.rect:
+                self.draw_box(self.rect)
+            else:
+                self.canvas.delete("selection")
+
+        def apply_rect(self):
+            if self.current is None:
+                return
+            try:
+                rect = parse_rectangle_fields((self.x.get(), self.y.get(), self.w.get(), self.h.get()),
+                                               self.current.width, self.current.height)
+            except Exception as exc:
+                messagebox.showerror("Invalid rectangle", str(exc))
+                return
+            self.set_rect(rect, "Typed rectangle applied. Arrows move 1 px; Shift + arrows move 10 px.")
+
+        def generate(self):
+            if self.source is None or self.current is None:
+                messagebox.showwarning("Nothing loaded", "Open a .directb2s first.")
+                return
+            try:
+                rect = parse_rectangle_fields((self.x.get(), self.y.get(), self.w.get(), self.h.get()),
+                                               self.current.width, self.current.height)
+                dots = (int(self.dots_x.get()),int(self.dots_y.get()))
+                display_id = int(self.dmd_id.get())
+                nix_name = self.nix_name.get().strip()
+                png_name = self.png_name.get().strip()
+                validate_filename(png_name, ".png")
+                validate_filename(nix_name, ".nix")
+                notice = layout_notice(self.source, nix_name)
+                if notice and not messagebox.askyesno(
+                        "Check VPX compatibility", notice + "\n\nGenerate anyway?"):
+                    return
+                paths = (self.source.parent / png_name, self.source.parent / nix_name)
+                states = tuple(output_state(p) for p in paths)
+                overwrite = any(states)
+                if overwrite:
+                    answer = messagebox.askyesno("Files already exist", "One or both output files already exist.\n\n"
+                                "Back up the existing files and replace them?\n\nThe .directb2s will not be touched.")
+                    if not answer:
+                        return
+                png,nix,backups = save_outputs(self.current,self.source,rect,self.style.get(),
+                             nix_name,display_id,dots,png_name, backup_existing=overwrite, expected_states=states)
+            except ValueError as exc:
+                messagebox.showwarning("Check DMD selection", str(exc))
+                return
+            except Exception as exc:
+                messagebox.showerror("Could not generate files", str(exc))
+                return
+            self.rect=rect
+            self.draw_box(rect)
+            messagebox.showinfo("Nixie layout created", output_report(png, nix, backups)
+                                + "\n\nThe original B2S was not modified.")
+            self.status.set(f"Generated {png.name} and {nix.name}. Original B2S unchanged.")
+
+    return App()
+
+
+def launch_gui(initial_file: Path | None) -> None:
+    create_app(initial_file).root.mainloop()
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Extract embedded B2S FullDMD art and build a Nixie ScoreView layout")
+    parser.add_argument("directb2s", nargs="?", type=Path, help="Optional source B2S file; otherwise opens file picker")
+    parser.add_argument("--rect", nargs=4, metavar=("X","Y","W","H"), type=int,
+                        help="Headless mode: generate with exact rectangle without opening GUI")
+    parser.add_argument("--style", choices=STYLES, default="Neon Plasma")
+    parser.add_argument("--image", help="Headless mode: choose embedded XML image element (default DMDImage if present)")
+    parser.add_argument("--display-id", type=int, default=0)
+    parser.add_argument("--dots", nargs=2, type=int, metavar=("W","H"), default=(128,32))
+    parser.add_argument("--backup-existing", action="store_true", help="Back up existing output files and replace them")
+    args = parser.parse_args(argv)
+    if args.rect:
+        if not args.directb2s:
+            parser.error("A .directb2s filename is required with --rect")
+        source = args.directb2s.resolve()
+        pictures = picture_candidates(source)
+        selected = next((p for p in pictures if p.element_name.lower()==(args.image or "dmdimage").lower()), None)
+        if selected is None:
+            if args.image:
+                parser.error("Image not found. Available: " + ", ".join(p.element_name for p in pictures))
+            selected = pictures[0]
+        png_name = suggest_png_name(source)
+        nix_name = suggest_nix_name(source)
+        notice = layout_notice(source, nix_name)
+        if notice:
+            print(notice, file=sys.stderr)
+        png,nix,backups = save_outputs(selected,source,tuple(args.rect),args.style,nix_name,
+                            args.display_id,tuple(args.dots),png_name,args.backup_existing)
+        print("Source untouched:", source)
+        print("Extracted image:",selected.description)
+        print(output_report(png, nix, backups))
+    else:
+        launch_gui(args.directb2s)
+
+
+if __name__ == "__main__":
+    main()

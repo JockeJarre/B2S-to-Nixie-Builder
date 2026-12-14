@@ -1,0 +1,38 @@
+# Local releases and generated output
+/releases/
+/dist/
+/build/
+*.zip
+*.bak-*
+.b2s_to_nixie_*
+/Demo Tables/
+*.nix
+*.png
+!docs/images/*.png
+
+# Table content and local settings
+*.[dD][iI][rR][eE][cC][tT][bB]2[sS]
+*.vpx
+*.vbs
+*.rom
+*.nv
+*.ini
+*.log
+*.tmp
+.env
+.env.*
+*.key
+*.pem
+
+# Development files
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.coverage
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+desktop.ini

@@ -1,0 +1,6 @@
+* text=auto eol=lf
+/b2s_to_nixie.py -text
+/Launch-B2S-to-Nixie.bat -text
+/B2S-to-Nixie-README.txt -text whitespace=cr-at-eol
+*.md text eol=lf
+*.png binary
