@@ -131,8 +131,9 @@ Click the preview to return keyboard focus after editing a field. A
 magnifier window is docked in the bottom-right corner of the window
 and shows the pixels around the cursor at 4x, so the exact position
 stays visible; the Show magnifier checkbox turns it off. The Weird
-colors (dark boost) checkbox false-colours the view so near-identical
-dark tones become completely different colours; it changes the view
+colors (dark boost) checkbox smooths the tones and false-colours them
+so near-identical dark tones become completely different colours
+without noisy regions turning into rainbow static; it changes the view
 only, never the coordinates or the PNG.
 
   Arrows                Move by 1 pixel

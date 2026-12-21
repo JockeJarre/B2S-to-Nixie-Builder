@@ -135,18 +135,21 @@ class Builder(unittest.TestCase):
 
     def test_dark_boost_image(self):
         # Identical tones keep exactly the same colour ...
-        img = Image.new("RGB", (2, 1))
-        img.putdata([(5, 5, 5), (5, 5, 5)])
-        boosted = b.dark_boost_image(img)
-        self.assertEqual(boosted.getpixel((0, 0)), boosted.getpixel((1, 0)))
+        flat = Image.new("RGB", (32, 8), (5, 5, 5))
+        boosted = b.dark_boost_image(flat)
+        self.assertEqual(boosted.getpixel((2, 4)), boosted.getpixel((29, 4)))
         # ... while near-identical dark tones come out completely
-        # different.
-        img.putdata([(5, 5, 5), (8, 8, 8)])
+        # different. The images are big enough for the median filter to
+        # behave; 5 and 8 fall in neighbouring bands (width 8).
+        img = Image.new("RGB", (32, 8), (5, 5, 5))
+        for x in range(16, 32):
+            for y in range(8):
+                img.putpixel((x, y), (8, 8, 8))
         boosted = b.dark_boost_image(img)
-        first, second = boosted.getpixel((0, 0)), boosted.getpixel((1, 0))
-        self.assertGreater(max(abs(x - y) for x, y in zip(first, second)), 60)
+        first, second = boosted.getpixel((2, 4)), boosted.getpixel((29, 4))
+        self.assertGreater(max(abs(a - c) for a, c in zip(first, second)), 60)
         # An alpha band is passed through unchanged.
-        rgba = Image.new("RGBA", (4, 4), (5, 5, 5, 128))
+        rgba = Image.new("RGBA", (16, 16), (5, 5, 5, 128))
         self.assertEqual(b.dark_boost_image(rgba).getchannel("A").getextrema(),
                          (128, 128))
 

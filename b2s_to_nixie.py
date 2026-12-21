@@ -261,27 +261,30 @@ def resize_rectangle(rect, dw, dh, image_width, image_height):
 def dark_boost_image(img):
     """False-colour the image so similar tones separate completely.
 
-    Luminance is quantised into flat bands - every pixel in a band gets
-    exactly the same colour - and each band is painted with a fully
-    saturated hue, so identical tones stay identical while neighbouring
-    tones become completely different colours. The dark zone gets the
-    finest bands, where the DMD opening lives. Display only - detection
-    and exports always use the original pixels.
+    Luminance is first smoothed with a median filter so compression noise
+    and dither collapse, then quantised into flat bands - every pixel in a
+    band gets exactly the same colour - and each band is painted with a
+    fully saturated hue. Identical tones stay identical while neighbouring
+    tones become completely different colours, without the rainbow static
+    that fine per-pixel banding produces on noisy artwork. Display only -
+    detection and exports always use the original pixels.
     """
-    lum = img.convert("L")
+    # Median filter (odd size) removes impulse noise and dither so flat dark
+    # areas stay a single colour instead of speckling across band edges.
+    lum = img.convert("L").filter(ImageFilter.MedianFilter(9))
 
     def band_of(i):
-        # Width 2 in the dark zone (0..63), 4 up to 159, 8 above:
-        # fine separation where it matters, calm gradients up top.
+        # Width 8 in the dark zone (0..63) - wide enough to absorb the
+        # residual noise - 10 up to 159, 16 above for calm gradients.
         if i < 64:
-            return i // 2
+            return i // 8
         if i < 160:
-            return 32 + (i - 64) // 4
-        return 56 + (i - 160) // 8
+            return 8 + (i - 64) // 10
+        return 17 + (i - 160) // 16
 
     band = lum.point([band_of(i) for i in range(256)])
     # 99 is coprime with 256, so every band lands on its own hue and
-    # neighbouring bands are ~140 degrees apart on the colour wheel.
+    # neighbouring bands are far apart on the colour wheel.
     hue = band.point([(i * 99) % 256 for i in range(256)])
     blank = Image.new("L", lum.size, 255)
     out = Image.merge("HSV", (hue, blank, blank)).convert("RGB")
