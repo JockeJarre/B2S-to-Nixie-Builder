@@ -230,21 +230,14 @@ class Builder(unittest.TestCase):
         app = self.app()
         self.source_written = True
         self.assertEqual(app.generate_button.cget("text"), "Generate PNG + .nix")
-        # Refusing the confirmation leaves the file untouched.
-        self.askyesno.return_value = False
         app.output_mode.set("b2s")
         app.update_mode()
         self.assertEqual(app.generate_button.cget("text"), "Save into B2S file")
+        # Saving asks nothing: the log strip above the action bar records it.
         app.generate_button.invoke()
         app.root.update()
-        self.assertIn("Write the DMD overlay", self.askyesno.call_args.args[1])
-        self.assertEqual(self.original, self.source.read_bytes())
-        self.assertEqual(list(self.folder.iterdir()), [self.source])
-        self.notify.assert_not_called()
-        # Accepting writes the overlay and a verified backup.
-        self.askyesno.return_value = True
-        app.generate_button.invoke()
-        app.root.update()
+        self.askyesno.assert_not_called()
+        self.showinfo.assert_not_called()
         self.notify.assert_called_once_with(True)
         backups = [p for p in self.folder.iterdir() if ".bak-" in p.name]
         self.assertEqual(len(backups), 1)
@@ -254,6 +247,8 @@ class Builder(unittest.TestCase):
         self.assertIn('<DMD Target="ScoreView" X="100" Y="70" W="600" H="150" '
                       'Dots="128,32"/>', text)
         self.assertNotIn("Style=", text)
+        self.assertIn("Saved the DMD overlay into", self.log_text(app))
+        self.assertIn("Backup: " + backups[0].name, self.log_text(app))
         # An explicit style is still written as a Style attribute.
         app.style.set("Red LED")
         app.generate_button.invoke()
@@ -268,6 +263,13 @@ class Builder(unittest.TestCase):
         self.assertEqual([p.name for p in self.folder.iterdir()
                           if p.suffix in (".png", ".nix")], [])
         self.assertIn("Saved the overlay", app.status.get())
+        # With Make backup off, saving replaces the file without a backup.
+        app.backup.set(False)
+        app.generate_button.invoke()
+        app.root.update()
+        self.assertEqual(len([p for p in self.folder.iterdir() if ".bak-" in p.name]), 2)
+        self.assertIn("No backup", self.log_text(app))
+        self.assertIn("No backup", app.status.get())
         # PNG/.nix mode still works afterwards and never touches the source.
         app.output_mode.set("files")
         app.update_mode()
@@ -275,6 +277,9 @@ class Builder(unittest.TestCase):
         app.root.update()
         self.assertTrue((self.folder / PNG).is_file())
         self.assertEqual(len(list(self.folder.glob("*.bak-*"))), 2)
+
+    def log_text(self, app):
+        return "\n".join(app.log_list.get(0, "end"))
 
     def app(self, dpi=96):
         root = tk.Tk()
@@ -401,10 +406,10 @@ class Builder(unittest.TestCase):
             app.generate_button.invoke()
             if i == 0:
                 self.askyesno.assert_not_called()
-                self.assertIn("Created Edited.png", self.showinfo.call_args.args[1])
+                self.assertIn("Created Edited.png", self.log_text(app))
             else:
-                self.assertIn("Replaced Edited.png", self.showinfo.call_args.args[1])
-                self.assertIn("Backup Edited.png.bak-", self.showinfo.call_args.args[1])
+                self.assertIn("Replaced Edited.png", self.log_text(app))
+                self.assertIn("Backup Edited.png.bak-", self.log_text(app))
                 self.assertTrue(any(p.read_bytes() == previous for p in self.folder.glob("*.nix.bak-*")))
             previous = nix.read_bytes()
             layout = previous.decode()
@@ -421,11 +426,12 @@ class Builder(unittest.TestCase):
         for path in backups:
             self.assertRegex(path.name, r"\.bak-\d{8}-\d{6}-\d{6}$")
             self.assertEqual(path.read_bytes(), png.read_bytes())
-        self.askyesno.return_value = False
+        app.backup.set(False)
         app.style.set("Neon Plasma")
         app.generate_button.invoke()
         self.assertEqual(nix.read_bytes(), previous)
         self.assertEqual(len(list(self.folder.glob("*.bak-*"))), 12)
+        self.assertIn("Make backup is off", self.log_text(app))
         self.showerror.assert_not_called()
         self.showwarning.assert_not_called()
 

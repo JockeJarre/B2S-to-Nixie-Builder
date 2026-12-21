@@ -58,9 +58,9 @@ The result is **182, 596, 1556, 389**. These values are specific to this demonst
 1. Under **Nixie DMD style**, the default is **(none)**: the style stays unset — layouts carry no active `Style:` line and saved B2S records no `Style` attribute — so the plugins apply their own automatic style. You can also select Neon Plasma, Red LED, Green LED, Yellow LED, Generic Plasma or Generic LED; then exactly one is active. The editor shows the placement. The live style appears in VPX.
 2. Check **Display source** and **Dot matrix**. `(omit)` lets VPX bind the table’s default display; it is the recommended starting point. The pulldown also lists the standard controller URIs — `ctrl://default/display`, VPMU, Serum, PinMAME, FlexDMD and segment displays — and accepts any custom `ctrl://` URI you type. `128 × 32` dots describe a conventional DMD controller. The larger W and H values above describe how much artwork the dots cover.
 3. Scroll down the settings panel if necessary. Check **PNG artwork** and **Nixie layout**. Keep the PNG name free of spaces. Prefer a stable layout name that matches the table folder. Read any naming warning before continuing.
-4. Choose the output mode in the bottom bar. **PNG + .nix** creates the sidecar pair described below; **Save into B2S file** writes the overlay into the backglass itself (see [Save into the B2S file](#save-into-the-b2s-file)). Then click the button — **Generate PNG + .nix** or **Save into B2S file**. If asked about replacement, choose **No** to keep existing files. Choose **Yes** only when you intend to replace them after backup.
+4. Choose the output mode in the bottom bar. **PNG + .nix** creates the sidecar pair described below; **Save into B2S file** writes the overlay into the backglass itself (see [Save into the B2S file](#save-into-the-b2s-file)). The **Make backup** checkbox next to the generate button (on by default) decides what happens when outputs already exist: with it on they are replaced after timestamped backups; with it off they are never replaced. Saving shows no confirmation or result dialogs — the log strip above the bottom bar records every outcome. Then click the button — **Generate PNG + .nix** or **Save into B2S file**.
 
-![Successful generation with the two output names in the editor and the confirmation in the bottom bar](images/generated.png)
+![Successful generation with the two output names in the editor and the log strip in the bottom bar](images/generated.png)
 
 The resulting folder contains these three relevant files. Other table files stay in place.
 
@@ -74,10 +74,10 @@ The PNG contains the background at full resolution. The green guide and live sco
 
 ## Save into the B2S file
 
-Select **Save into B2S file** in the bottom bar to write the DMD overlay into the backglass itself instead of creating sidecar files. This is the only mode that changes the original, so the builder asks for confirmation first.
+Select **Save into B2S file** in the bottom bar to write the DMD overlay into the backglass itself instead of creating sidecar files. This is the only mode that changes the original, so saving no longer asks first — it just records what happened in the log strip above the bottom bar and plays the completion chime.
 
 - Only the `<Displays>` section is rewritten. Every other byte — including the embedded base64 artwork — stays untouched, and the file’s original encoding (UTF-8 or UTF-16) is preserved.
-- A SHA-256-verified backup such as `Table.directb2s.bak-20261221-153000-123456` is created before the file is replaced. To undo, set the backup aside and copy it back under its original name.
+- With **Make backup** on (the default), a SHA-256-verified backup such as `Table.directb2s.bak-20261221-153000-123456` is created before the file is replaced. To undo, set the backup aside and copy it back under its original name. With **Make backup** off the file is replaced directly — keep your own copies if you need them.
 - The rectangle is stored in the selected image’s pixels and scaled to the target view’s artwork dimensions when they differ. DMD-family images target `ScoreView`; `BackglassImage` targets `Backglass`.
 - If the file already defines a `<DMD>` overlay, the editor loads its rectangle, style, dots and source as the starting point. Auto-detect still works.
 - In batch mode, the same output choice applies. Files whose `<Displays>` section already carries entries are **Skipped** with a reason; every other write gets the same verified backup.

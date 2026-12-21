@@ -30,8 +30,11 @@ Quick start
    ctrl:// URIs. Scroll the settings panel to reach the remaining fields
    on smaller screens.
 6. Choose the output mode in the bottom bar: PNG + .nix or Save into B2S
-   file (see below). Then click Generate PNG + .nix or Save into B2S
-   file. In PNG + .nix mode both files go beside the selected backglass.
+   file (see below). The Make backup checkbox next to the generate button
+   (on by default) decides whether existing outputs are backed up before
+   replacement. Then click Generate PNG + .nix or Save into B2S file; the
+   log strip above the bottom bar records every result. In PNG + .nix mode
+   both files go beside the selected backglass.
    A chime plays when generation finishes. Opening, detecting and editing
    in the GUI do not write any output. Close the active table before
    replacing its files.
@@ -92,15 +95,19 @@ Save into the B2S file
 
 Select Save into B2S file in the bottom bar (editor or batch) to write the
 DMD overlay into the backglass itself instead of creating sidecar files.
-This is the only mode that changes the original, so the builder asks for
-confirmation first.
+This is the only mode that changes the original. In the editor, saving no
+longer asks first: it records what happened in the log strip above the
+bottom bar and plays the completion chime. Batch still asks once before
+it starts.
 
 - Only the Displays section is rewritten. Every other byte, including the
   embedded base64 artwork, stays untouched, and the file's encoding
   (UTF-8 or UTF-16) is preserved.
-- A SHA-256-verified backup such as Table.directb2s.bak-20261221-153000-123456
-  is created before the file is replaced. To undo, copy the backup back
-  under its original name.
+- With Make backup on (the default), a SHA-256-verified backup such as
+  Table.directb2s.bak-20261221-153000-123456 is created before the file
+  is replaced. To undo, copy the backup back under its original name.
+  With Make backup off the file is replaced directly — keep your own
+  copies if you need them.
 - If the file already defines a DMD overlay, the editor loads its
   rectangle, style, dots and source as the starting point. Auto-detect
   still works.
@@ -148,11 +155,14 @@ over the folder layout. A folder layout can affect multiple versions.
 If neither name matches, check the warning and edit the layout name as
 needed. Check for shared PNG names before replacing an existing image.
 
-The GUI asks before replacing files. Each existing output is backed up
-first with a suffix such as .bak-20261214-153000-123456. The result lists
-created files, replacements and backups. To undo, set aside the generated
-files and copy each matching backup back to its original name, removing
-the .bak-... suffix. Keep the PNG and .nix from the same generation together.
+The GUI does not ask before replacing files. The Make backup checkbox in
+the bottom bar (on by default) decides: with it on, each existing output
+is backed up first with a suffix such as .bak-20261214-153000-123456;
+with it off, existing outputs are never replaced and the log strip above
+the bottom bar says why. The log lists created files, replacements and
+backups. To undo, set aside the generated files and copy each matching
+backup back to its original name, removing the .bak-... suffix. Keep the
+PNG and .nix from the same generation together.
 
 Nixie compatibility
 -------------------

@@ -10,6 +10,7 @@
 - Changed the default DMD style to **(none)**: saved B2S records carry no `Style` attribute and Nixie layouts no active `Style:` line, so the plugins apply their own automatic style. All six supported styles remain selectable.
 - The editor loads an existing `<DMD>` overlay — rectangle, style, dots and source — as its starting point; auto-detect still works.
 - Added an audible completion chime for batch runs and editor exports/saves.
+- The editor no longer shows confirmation or result dialogs when saving. A log strip above the bottom bar records every outcome, and a new **Make backup** checkbox (on by default) decides whether existing outputs are backed up before replacement. With it off, existing outputs are never replaced.
 
 ## v1.1.0
 

@@ -1,6 +1,6 @@
 # RedboneLabs B2S to Nixie Builder
 
-Place a live score display inside your table’s FullDMD artwork. This Windows utility reads the `.directb2s` or `.B2SPro` backglass and creates a PNG and a Nixie layout **without modifying the original file**. An opt-in mode can also write the DMD overlay into the B2S file itself, after a verified backup.
+Place a live score display inside your table’s FullDMD artwork. This Windows utility reads the `.directb2s` or `.B2SPro` backglass and creates a PNG and a Nixie layout **without modifying the original file**. An opt-in mode can also write the DMD overlay into the B2S file itself; the **Make backup** checkbox (on by default) decides whether a verified backup is made first.
 
 **[Download v1.1.0 for Windows](https://github.com/RedboneLabs/B2S-to-Nixie-Builder/releases/download/v1.1.0/B2S-to-Nixie-Builder-v1.1.0.zip)** · [Release notes](https://github.com/RedboneLabs/B2S-to-Nixie-Builder/releases/tag/v1.1.0) · [Illustrated guide](docs/USER_GUIDE.md) · [Troubleshooting](docs/TROUBLESHOOTING.md)
 
@@ -29,7 +29,7 @@ The native B2S overlay worked in our tests. Saving it changed the backglass file
 | Changing the display style | Defaults to **(none)** — the style stays unset; picking one activates it and comments the alternatives |
 | Choosing the live display feed | Offers the standard controller URIs in a pulldown and accepts custom `ctrl://` entries |
 | Repeating the process across tables | Scans folders, separates uncertain cases and generates Ready items |
-| Protecting existing work | Reads the backglass without writing to it, checks outputs and verifies backups |
+| Protecting existing work | Reads the backglass without writing to it, checks outputs, keeps a **Make backup** checkbox on by default and verifies backups |
 
 ## Install and launch
 
@@ -54,7 +54,7 @@ You can prepare files without VPX running. To display live scores, use a working
 | Ctrl + Shift + arrows | Resize by 10 pixels |
 
 4. Start with style **(none)**, display source **(omit)** and **128 × 32** dots if they suit your table. **(none)** leaves the style unset — saved B2S records carry no `Style` attribute and layouts no active `Style:` line — so the plugins apply their own automatic style. The **Display source** pulldown lists the standard controller URIs — default, VPMU, Serum, PinMAME, FlexDMD and segment displays — and accepts any custom `ctrl://` URI. Omitting the source lets VPX bind the table’s default display. Other styles are Red LED, Green LED, Yellow LED, Generic Plasma and Generic LED. Build 7328 rejects Legacy VPX, so it appears only in a comment.
-5. Choose the output mode in the bottom bar: **PNG + .nix** writes both files beside the backglass, **Save into B2S file** writes the DMD overlay into the backglass itself (see [Protect your files](#protect-your-files)). Then click the generate button and reopen the table from your usual frontend to check the score during play.
+5. Choose the output mode in the bottom bar: **PNG + .nix** writes both files beside the backglass, **Save into B2S file** writes the DMD overlay into the backglass itself (see [Protect your files](#protect-your-files)). The **Make backup** checkbox next to the generate button (on by default) decides whether existing outputs are backed up before replacement. Saving records every result in the log strip above the bottom bar. Then click the generate button and reopen the table from your usual frontend to check the score during play.
 
 | Orbit Run example | Filename |
 | --- | --- |
@@ -78,9 +78,9 @@ Check the shared display settings — style, display source and dot dimensions �
 
 ## Protect your files
 
-If either output already exists, batch mode skips the pair by default. The editor asks before replacing files. An approved replacement creates timestamped backups and verifies them with SHA-256. To undo it, set aside the generated pair and restore each backup under its original name. [Recovery steps](docs/USER_GUIDE.md#restore-previous-files)
+If either output already exists, batch mode skips the pair by default. In the editor, the **Make backup** checkbox in the bottom bar (on by default) decides what happens: with it on, existing outputs are replaced after timestamped backups; with it off, they are never replaced and the log strip above the bar explains why. Saving itself no longer shows confirmation or result dialogs — every outcome is recorded in the log strip, and a chime plays. A backup creates a timestamped copy verified with SHA-256. To undo it, set aside the generated pair and restore each backup under its original name. [Recovery steps](docs/USER_GUIDE.md#restore-previous-files)
 
-**Save into B2S file** deliberately changes the original. The builder rewrites only the `<Displays>` section — every other byte, including the embedded base64 artwork, stays untouched — and installs a SHA-256-verified `.bak-` copy before replacing the file. The editor loads an existing overlay as its starting point; batch skips files whose `<Displays>` section already carries entries.
+**Save into B2S file** deliberately changes the original. The builder rewrites only the `<Displays>` section — every other byte, including the embedded base64 artwork, stays untouched — and with **Make backup** on installs a SHA-256-verified `.bak-` copy before replacing the file. The editor loads an existing overlay as its starting point; batch skips files whose `<Displays>` section already carries entries.
 
 ## If something looks wrong
 

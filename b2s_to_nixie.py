@@ -597,14 +597,15 @@ def rewrite_displays(text: str, element: str) -> str:
 def save_into_b2s(source: Path, picture: PictureCandidate,
                   rect: tuple[int, int, int, int], target: str,
                   view_dims: tuple[int, int] | None, style: str,
-                  source_uri: str, dots: tuple[int, int]) -> Path:
+                  source_uri: str, dots: tuple[int, int],
+                  backup: bool = True) -> Path | None:
     """Write the DMD overlay into the B2S file itself and return its backup path.
 
     The rectangle is given in the selected image's pixels and mapped onto the
     target view's artwork. Only the <Displays>/<DMD> section changes; the rest
     of the file (including the embedded base64 images) is preserved byte for
-    byte. The original is backed up and verified before the new content is
-    installed atomically.
+    byte. With backup enabled (the default) the original is backed up and
+    verified before the new content is installed atomically.
     """
     if not is_b2s_file(source):
         raise ValueError("Only .directb2s and .B2SPro files can be edited in place.")
@@ -624,14 +625,15 @@ def save_into_b2s(source: Path, picture: PictureCandidate,
         ET.fromstring(probe)
     except ET.ParseError as exc:
         raise ValueError(f"The edited document is no longer valid XML: {exc}") from exc
-    stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
-    backup = verified_backup(source, stamp)
+    backup_path = None
+    if backup:
+        backup_path = verified_backup(source, datetime.now().strftime("%Y%m%d-%H%M%S-%f"))
     tmp = stage_file(source, bom + updated.encode(codec))
     try:
         install_file(tmp, source, state)
     finally:
         tmp.unlink(missing_ok=True)
-    return backup
+    return backup_path
 
 
 def layout_notice(source: Path, filename: str, tables=None) -> str:
@@ -1311,6 +1313,7 @@ def create_app(initial_file: Path | None = None):
             self.h = tk.StringVar(value="")
             self.lock_ratio = tk.BooleanVar(value=True)
             self.output_mode = tk.StringVar(value="files")
+            self.backup = tk.BooleanVar(value=True)
             self.status = tk.StringVar(value="Open a .directb2s or .B2SPro file to begin. "
                                              "PNG mode never changes the source.")
 
@@ -1331,6 +1334,7 @@ def create_app(initial_file: Path | None = None):
             footer.pack(side="bottom", fill="x")
             self.generate_button = ttk.Button(footer, text="Generate PNG + .nix", command=self.generate)
             self.generate_button.pack(side="right", padx=(12, 0), ipadx=12, ipady=5)
+            ttk.Checkbutton(footer, text="Make backup", variable=self.backup).pack(side="right", padx=(0, 8))
             mode_box = ttk.Frame(footer)
             mode_box.pack(side="right", padx=(0, 4))
             for value, text in (("files", "PNG + .nix"), ("b2s", "Save into B2S file")):
@@ -1341,6 +1345,14 @@ def create_app(initial_file: Path | None = None):
             status_label.pack(side="left", fill="x", expand=True)
             status_label.bind("<Configure>", lambda event: status_label.configure(
                 wraplength=max(150, event.width - 6)))
+
+            # A thin log strip above the action bar records what every save did,
+            # so saving itself no longer needs confirmation or result requesters.
+            log_frame = ttk.Frame(self.root, padding=(10, 2, 10, 0))
+            log_frame.pack(side="bottom", fill="x")
+            self.log_list = tk.Listbox(log_frame, height=3, borderwidth=1,
+                                       relief="sunken", activestyle="none")
+            self.log_list.pack(fill="x")
 
             body = ttk.Frame(self.root, padding=(8, 2, 8, 4))
             body.pack(side="top", fill="both", expand=True)
@@ -1429,7 +1441,7 @@ def create_app(initial_file: Path | None = None):
             ttk.Entry(side, textvariable=self.png_name).pack(fill="x")
             ttk.Label(side, text="Nixie layout:").pack(anchor="w", pady=(6,2))
             ttk.Entry(side, textvariable=self.nix_name).pack(fill="x")
-            ttk.Label(side, text="If files already exist, backups are made\nbefore they are replaced.",
+            ttk.Label(side, text="With Make backup on, existing outputs are backed\nup before they are replaced.",
                       justify="left", foreground="#555555").pack(anchor="w", pady=(9, 0))
             self.root.bind("<MouseWheel>", self.scroll_settings)
 
@@ -1713,6 +1725,12 @@ def create_app(initial_file: Path | None = None):
                 text="Save into B2S file" if self.output_mode.get() == "b2s"
                 else "Generate PNG + .nix")
 
+        def log_message(self, message):
+            self.log_list.insert("end", datetime.now().strftime("%H:%M:%S") + "  " + message)
+            if self.log_list.size() > 200:
+                self.log_list.delete(0, self.log_list.size() - 200)
+            self.log_list.see("end")
+
         def generate(self):
             if self.source is None or self.current is None:
                 messagebox.showwarning("Nothing loaded", "Open a .directb2s or .B2SPro file first.")
@@ -1725,17 +1743,11 @@ def create_app(initial_file: Path | None = None):
                 dots = (int(self.dots_x.get()),int(self.dots_y.get()))
                 source_uri = validate_source(self.dmd_source.get())
                 if in_file:
-                    if not messagebox.askyesno(
-                            "Save into B2S file",
-                            f"Write the DMD overlay into {self.source.name} itself?\n\n"
-                            "Only the <Displays> section changes; every other byte of the file "
-                            "is preserved. A verified backup is made before the file is replaced.",
-                            parent=self.root):
-                        return
                     target = overlay_target(self.current.element_name)
                     backup = save_into_b2s(self.source, self.current, rect, target,
                                            overlay_view_dims(self.pictures, target),
-                                           self.style.get(), source_uri, dots)
+                                           self.style.get(), source_uri, dots,
+                                           backup=self.backup.get())
                 else:
                     nix_name = self.nix_name.get().strip()
                     png_name = self.png_name.get().strip()
@@ -1745,33 +1757,40 @@ def create_app(initial_file: Path | None = None):
                     if notice and not messagebox.askyesno(
                             "Check VPX compatibility", notice + "\n\nGenerate anyway?"):
                         return
-                    paths = (self.source.parent / png_name, self.source.parent / nix_name)
-                    states = tuple(output_state(p) for p in paths)
-                    overwrite = any(states)
-                    if overwrite:
-                        answer = messagebox.askyesno("Files already exist", "One or both output files already exist.\n\n"
-                                    "Back up the existing files and replace them?\n\nThe .directb2s will not be touched.")
-                        if not answer:
-                            return
+                    states = tuple(output_state(self.source.parent / name)
+                                   for name in (png_name, nix_name))
                     png,nix,backups = save_outputs(self.current,self.source,rect,self.style.get(),
-                                 nix_name,source_uri,dots,png_name, backup_existing=overwrite, expected_states=states)
+                                 nix_name,source_uri,dots,png_name, backup_existing=self.backup.get(),
+                                 expected_states=states)
             except ValueError as exc:
                 messagebox.showwarning("Check DMD selection", str(exc))
                 return
+            except FileExistsError as exc:
+                self.log_message("Error: " + str(exc))
+                if not self.backup.get():
+                    self.log_message("Make backup is off, so existing outputs are never replaced. "
+                                     "Turn it on, or remove or rename the existing files.")
+                self.status.set("Save stopped. See the log above.")
+                return
             except Exception as exc:
-                messagebox.showerror("Could not generate files", str(exc))
+                self.log_message("Error: " + str(exc))
+                self.status.set("Save failed. See the log above.")
                 return
             self.rect=rect
             self.draw_box(rect)
             notify(True)
             if in_file:
-                messagebox.showinfo("Overlay saved",
-                                    f"The DMD overlay was written into {self.source.name}.\n\n"
-                                    f"Backup: {backup}")
-                self.status.set(f"Saved the overlay into {self.source.name}. Backup created.")
+                self.log_message(f"Saved the DMD overlay into {self.source.name}.")
+                if backup is not None:
+                    self.log_message(f"Backup: {backup.name}")
+                    self.status.set(f"Saved the overlay into {self.source.name}. Backup created.")
+                else:
+                    self.log_message("No backup: Make backup is off.")
+                    self.status.set(f"Saved the overlay into {self.source.name}. No backup.")
             else:
-                messagebox.showinfo("Nixie layout created", output_report(png, nix, backups)
-                                    + "\n\nThe original B2S was not modified.")
+                for line in output_report(png, nix, backups).splitlines():
+                    self.log_message(line)
+                self.log_message("Original B2S unchanged.")
                 self.status.set(f"Generated {png.name} and {nix.name}. Original B2S unchanged.")
 
     return App()
