@@ -157,15 +157,18 @@ the .bak-... suffix. Keep the PNG and .nix from the same generation together.
 Nixie compatibility
 -------------------
 
-Defaults are Neon Plasma, display source (omit) and 128 x 32 dots. With
-(omit) the layout carries no Src line and Nixie binds the table's
-automatic default display. Any other selection — a standard URI such as
-Src: ctrl://PinMAME/display?id=0 or a custom ctrl:// URI — is written
-verbatim. Check the controller and dimensions for unusual tables. The six
-supported styles are Neon Plasma, Red LED, Green LED, Yellow LED, Generic
-Plasma and Generic LED. Exactly one is active. Legacy VPX remains a
-commented reference only because VPX 10.9 build 7328 rejects it as an
-active style. It is unavailable in the GUI and command line.
+Defaults are style (none), display source (omit) and 128 x 32 dots.
+(none) leaves the style unset: the layout carries no active Style line
+and a saved B2S record no Style attribute, so the plugins apply their
+own automatic style. With (omit) the layout carries no Src line and
+Nixie binds the table's automatic default display. Any other selection
+— a standard URI such as Src: ctrl://PinMAME/display?id=0 or a custom
+ctrl:// URI — is written verbatim. Check the controller and dimensions
+for unusual tables. The six supported styles are Neon Plasma, Red LED,
+Green LED, Yellow LED, Generic Plasma and Generic LED; when one is
+picked, exactly one is active. Legacy VPX remains a commented reference
+only because VPX 10.9 build 7328 rejects it as an active style. It is
+unavailable in the GUI and command line.
 
 The PNG captures static art only. Dynamic bulbs and animations remain
 in the original B2S file. Nixie needs to be enabled and own ScoreView

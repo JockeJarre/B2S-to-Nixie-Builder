@@ -26,7 +26,7 @@ The native B2S overlay worked in our tests. Saving it changed the backglass file
 | Locating the scoring opening | Suggests a framed dark rectangle for visual review |
 | Measuring and positioning scores | Maps mouse drags and key presses to original image pixels |
 | Writing layouts and fixing image paths | Creates a matching `.nix` and a space-free PNG name |
-| Changing the display style | Activates one supported style and comments the alternatives |
+| Changing the display style | Defaults to **(none)** — the style stays unset; picking one activates it and comments the alternatives |
 | Choosing the live display feed | Offers the standard controller URIs in a pulldown and accepts custom `ctrl://` entries |
 | Repeating the process across tables | Scans folders, separates uncertain cases and generates Ready items |
 | Protecting existing work | Reads the backglass without writing to it, checks outputs and verifies backups |
@@ -53,7 +53,7 @@ You can prepare files without VPX running. To display live scores, use a working
 | Ctrl + Up / Down | Decrease / increase height |
 | Ctrl + Shift + arrows | Resize by 10 pixels |
 
-4. Start with **Neon Plasma**, display source **(omit)** and **128 × 32** dots if they suit your table. The **Display source** pulldown lists the standard controller URIs — default, VPMU, Serum, PinMAME, FlexDMD and segment displays — and accepts any custom `ctrl://` URI. Omitting the source lets VPX bind the table’s default display. Other styles are Red LED, Green LED, Yellow LED, Generic Plasma and Generic LED. Build 7328 rejects Legacy VPX, so it appears only in a comment.
+4. Start with style **(none)**, display source **(omit)** and **128 × 32** dots if they suit your table. **(none)** leaves the style unset — saved B2S records carry no `Style` attribute and layouts no active `Style:` line — so the plugins apply their own automatic style. The **Display source** pulldown lists the standard controller URIs — default, VPMU, Serum, PinMAME, FlexDMD and segment displays — and accepts any custom `ctrl://` URI. Omitting the source lets VPX bind the table’s default display. Other styles are Red LED, Green LED, Yellow LED, Generic Plasma and Generic LED. Build 7328 rejects Legacy VPX, so it appears only in a comment.
 5. Choose the output mode in the bottom bar: **PNG + .nix** writes both files beside the backglass, **Save into B2S file** writes the DMD overlay into the backglass itself (see [Protect your files](#protect-your-files)). Then click the generate button and reopen the table from your usual frontend to check the score during play.
 
 | Orbit Run example | Filename |

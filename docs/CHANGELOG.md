@@ -7,6 +7,7 @@
 - Accept `.B2SPro` files in addition to `.directb2s`; both carry the same `DirectB2SData` XML.
 - Added an optional **Save into B2S file** mode to the editor and batch. It rewrites only the `<Displays>` section, preserves every other byte and the file’s encoding, and installs a SHA-256-verified timestamped backup before replacing the file. Batch skips files whose `<Displays>` section already carries entries.
 - Replaced the numeric PinMAME display ID with a **Display source** pulldown. It offers the standard controller URIs (default, VPMU, Serum, PinMAME, FlexDMD, segment), accepts custom `ctrl://` URIs, and defaults to `(omit)` so the plugins bind the automatic display.
+- Changed the default DMD style to **(none)**: saved B2S records carry no `Style` attribute and Nixie layouts no active `Style:` line, so the plugins apply their own automatic style. All six supported styles remain selectable.
 - The editor loads an existing `<DMD>` overlay — rectangle, style, dots and source — as its starting point; auto-detect still works.
 - Added an audible completion chime for batch runs and editor exports/saves.
 

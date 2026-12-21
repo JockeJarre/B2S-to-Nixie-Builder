@@ -82,7 +82,7 @@ This is the output produced by the editor for the [adjusted Orbit Run example](U
             Rect: [182,596,1556,389]
             # Style: Legacy VPX (unsupported in VPX 10.9 build 7328)
             # Uncomment one supported Style at a time.
-            Style: Neon Plasma
+            # Style: Neon Plasma
             # Style: Red LED
             # Style: Green LED
             # Style: Yellow LED
@@ -93,7 +93,7 @@ This is the output produced by the editor for the [adjusted Orbit Run example](U
 
 `Fit: Contain` preserves the artwork proportions. The first visual fills the layout. The second visual draws its 128 × 32 dots inside a 1556 × 389 rectangle. The **Display source** pulldown chooses the controller feed. The default `(omit)` writes no `Src` line, and Nixie then binds its automatic default display; any other selection — a standard URI such as `ctrl://PinMAME/display?id=0` or a custom `ctrl://` URI — is written verbatim. Dot dimensions are user settings. The builder does not inspect a ROM to discover them.
 
-The picture uses a literal unquoted `Image` path relative to the layout. The controller uses `Src` when a source is selected. Exactly one supported style is active. The [build 7328 style parser](https://github.com/vpinball/vpinball/blob/01908a0fbcfed59c40bb37f69bade2c36c857fe0/plugins/nixie/NixieLayoutFile.cpp#L342-L363) accepts the six selectable names above and rejects an active `Legacy VPX`.
+The picture uses a literal unquoted `Image` path relative to the layout. The controller uses `Src` when a source is selected. By default no style is set — every `Style:` line above stays commented — so the plugins apply their own automatic style (build 7328 renders a DMD visual without `Style:` as Neon Plasma; newer builds treat it as Auto). When a style is chosen, exactly one supported style is active. The [build 7328 style parser](https://github.com/vpinball/vpinball/blob/01908a0fbcfed59c40bb37f69bade2c36c857fe0/plugins/nixie/NixieLayoutFile.cpp#L342-L363) accepts the six selectable names above and rejects an active `Legacy VPX`. Saved B2S records follow the plugin's `WriteDisplays`: no `Style` attribute for the unset default, one attribute when a style is chosen.
 
 ### Naming and lookup order
 

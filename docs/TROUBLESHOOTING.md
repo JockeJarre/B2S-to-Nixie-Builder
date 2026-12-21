@@ -51,7 +51,7 @@ An empty or invalid selection prevents generation. Enter four whole numbers. Wid
 1. **Check the table.** Does the ROM normally run and provide a dot matrix display? A segmented display or a different controller may need a different layout.
 2. **Check the source.** The default `(omit)` writes no `Src` line and Nixie binds the table’s automatic default display. A multi-display table or a non-DMD screen may need an explicit source such as `ctrl://PinMAME/display?id=1`, `ctrl://VPMU/display?id=0` or a segment URI. Use the display documented for that table.
 3. **Check dot dimensions.** A conventional display may use `Size: [128,32]`. These are controller dots. Keep the artwork-sized rectangle in `Rect`.
-4. **Check the style.** Build 7328 rejects an active `Style: Legacy VPX`. Leave it commented and use exactly one supported style, such as `Style: Neon Plasma`. Regenerate older layouts after backing up any edits.
+4. **Check the style.** The default `(none)` writes no active `Style:` line and the plugins apply their automatic style. Build 7328 rejects an active `Style: Legacy VPX` — leave it commented. When you set a style, use exactly one supported style, such as `Style: Neon Plasma`. Regenerate older layouts after backing up any edits.
 5. **Check playback.** Reopen the table and observe an actual score change. The builder preview never connects to a running ROM.
 
 ## The wrong presentation appears

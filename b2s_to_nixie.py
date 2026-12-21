@@ -50,6 +50,12 @@ STYLES = (
     "Yellow LED", "Generic Plasma", "Generic LED",
 )
 
+# "(none)" leaves the style unset: B2S <DMD> records then carry no Style
+# attribute (the B2S plugin treats an absent style as automatic, derived from
+# the display's actual hardware) and Nixie layouts no active Style line.
+NO_STYLE = "(none)"
+STYLE_OPTIONS = (NO_STYLE,) + STYLES
+
 # Display source selections, mirroring the standard controller URIs offered by
 # companion tools such as Quixie. "(omit)" keeps the plugin's automatic binding:
 # B2S <DMD> records then carry no Source attribute and Nixie layouts no Src
@@ -408,7 +414,7 @@ def render_layout(png_name: str, width: int, height: int,
                   rect: tuple[int, int, int, int], style: str,
                   source_uri: str = OMIT_SOURCE, dots: tuple[int, int] = (128, 32)) -> str:
     validate_rect(rect, width, height)
-    if style not in STYLES:
+    if style not in STYLE_OPTIONS:
         raise ValueError(f"Unsupported style selection: {style}")
     source_uri = validate_source(source_uri)
     if dots[0] < 1 or dots[1] < 1:
@@ -488,9 +494,10 @@ def overlay_dmd_element(target: str, rect: tuple[int, int, int, int], style: str
     """One <DMD> overlay record, in the attribute order the plugin itself writes.
 
     Like the plugin's WriteDisplays, Source is omitted for the automatic
-    default display; any other controller URI is written verbatim.
+    default display, Style is omitted for "(none)" (the plugin's automatic
+    style), and any other controller URI is written verbatim.
     """
-    if style not in STYLES:
+    if style not in STYLE_OPTIONS:
         raise ValueError(f"Unsupported style selection: {style}")
     source_uri = validate_source(source_uri)
     if dots[0] < 1 or dots[1] < 1:
@@ -499,8 +506,10 @@ def overlay_dmd_element(target: str, rect: tuple[int, int, int, int], style: str
     attrs = [f'Target="{target}"']
     if source_uri != OMIT_SOURCE:
         attrs.append(f'Source="{source_uri}"')
-    attrs += [f'X="{x}"', f'Y="{y}"', f'W="{w}"', f'H="{h}"',
-              f'Style="{style}"', f'Dots="{dots[0]},{dots[1]}"']
+    attrs += [f'X="{x}"', f'Y="{y}"', f'W="{w}"', f'H="{h}"']
+    if style != NO_STYLE:
+        attrs.append(f'Style="{style}"')
+    attrs.append(f'Dots="{dots[0]},{dots[1]}"')
     return "<DMD " + " ".join(attrs) + "/>"
 
 
@@ -1034,7 +1043,7 @@ def create_app(initial_file: Path | None = None):
                 ttk.Radiobutton(settings, text=text, value=value, variable=self.mode,
                                 command=self.refresh).pack(side="left", padx=(6, 0))
             ttk.Label(settings, text="Style").pack(side="left", padx=(14, 0))
-            self.style = ttk.Combobox(settings, values=STYLES, state="readonly",
+            self.style = ttk.Combobox(settings, values=STYLE_OPTIONS, state="readonly",
                                       textvariable=app.style, width=16)
             self.style.pack(side="left", padx=6)
             ttk.Label(settings, text="Source").pack(side="left", padx=(14, 2))
@@ -1188,7 +1197,7 @@ def create_app(initial_file: Path | None = None):
                 style = self.app.style.get()
                 source_uri = validate_source(self.app.dmd_source.get())
                 dots = (int(self.app.dots_x.get()), int(self.app.dots_y.get()))
-                if style not in STYLES or min(dots) < 1:
+                if style not in STYLE_OPTIONS or min(dots) < 1:
                     raise ValueError
             except ValueError:
                 messagebox.showwarning("Check settings", "Choose a supported style, a valid ctrl:// display "
@@ -1289,7 +1298,7 @@ def create_app(initial_file: Path | None = None):
             self.preview_bounds = (0, 0, 1, 1)
             self.pending_redraw = None
             self.preview_img = None
-            self.style = tk.StringVar(value="Neon Plasma")
+            self.style = tk.StringVar(value=NO_STYLE)
             self.source_choice = tk.StringVar()
             self.nix_name = tk.StringVar()
             self.png_name = tk.StringVar()
@@ -1401,7 +1410,7 @@ def create_app(initial_file: Path | None = None):
             ttk.Label(side, text="Arrows move • Ctrl + arrows resize\nAdd Shift for 10 px instead of 1 px.",
                       foreground="#135f45", justify="left", wraplength=side_width-50).pack(anchor="w", pady=(6, 0))
             ttk.Label(side, text="Nixie DMD style").pack(anchor="w", pady=(12,2))
-            ttk.Combobox(side, textvariable=self.style, state="readonly", values=STYLES).pack(fill="x")
+            ttk.Combobox(side, textvariable=self.style, state="readonly", values=STYLE_OPTIONS).pack(fill="x")
 
             ttk.Label(side, text="Display source (controller URI)", padding=(0, 10, 0, 0)).pack(anchor="w")
             ttk.Combobox(side, textvariable=self.dmd_source, values=SOURCE_OPTIONS).pack(fill="x")
@@ -1511,9 +1520,10 @@ def create_app(initial_file: Path | None = None):
                     self.status.set("This file defines an overlay, but its rectangle could not "
                                     "be read. Draw the opening or enter X/Y/W/H manually.")
                 return
+            # No Style attribute (or an unknown one) means the plugin's
+            # automatic style: show "(none)" like the default.
             style = attrs.get("style", "")
-            if style in STYLES:
-                self.style.set(style)
+            self.style.set(style if style in STYLES else NO_STYLE)
             dots = attrs.get("dots", "")
             if re.fullmatch(r"\s*\d+\s*,\s*\d+\s*", dots):
                 wide, high = (int(part) for part in dots.split(","))
@@ -1777,7 +1787,9 @@ def main(argv=None):
                         help="Optional .directb2s or .B2SPro source file; otherwise opens file picker")
     parser.add_argument("--rect", nargs=4, metavar=("X","Y","W","H"), type=int,
                         help="Headless mode: generate with exact rectangle without opening GUI")
-    parser.add_argument("--style", choices=STYLES, default="Neon Plasma")
+    parser.add_argument("--style", choices=STYLE_OPTIONS, default=NO_STYLE,
+                        help='DMD style, or "(none)" (default) to leave it unset so the '
+                             'plugins bind their automatic style')
     parser.add_argument("--image", help="Headless mode: choose embedded XML image element (default DMDImage if present)")
     parser.add_argument("--source", default=OMIT_SOURCE,
                         help="Display source: a ctrl:// URI (e.g. ctrl://PinMAME/display?id=0) or (omit) "

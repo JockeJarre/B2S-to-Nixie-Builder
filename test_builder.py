@@ -250,8 +250,15 @@ class Builder(unittest.TestCase):
         self.assertEqual(len(backups), 1)
         self.assertEqual(backups[0].read_bytes(), self.original)
         text = self.source.read_text()
+        # The default style "(none)" leaves no Style attribute behind.
         self.assertIn('<DMD Target="ScoreView" X="100" Y="70" W="600" H="150" '
-                      'Style="Neon Plasma" Dots="128,32"/>', text)
+                      'Dots="128,32"/>', text)
+        self.assertNotIn("Style=", text)
+        # An explicit style is still written as a Style attribute.
+        app.style.set("Red LED")
+        app.generate_button.invoke()
+        app.root.update()
+        self.assertIn('Style="Red LED"', self.source.read_text())
         # Everything outside the new <Displays> section is byte-identical.
         original_text = self.original.decode()
         head = original_text[:original_text.index("</DirectB2SData>")]
@@ -267,7 +274,7 @@ class Builder(unittest.TestCase):
         app.generate_button.invoke()
         app.root.update()
         self.assertTrue((self.folder / PNG).is_file())
-        self.assertEqual(len(list(self.folder.glob("*.bak-*"))), 1)
+        self.assertEqual(len(list(self.folder.glob("*.bak-*"))), 2)
 
     def app(self, dpi=96):
         root = tk.Tk()
@@ -382,14 +389,14 @@ class Builder(unittest.TestCase):
 
     def test_styles_and_backups(self):
         app = self.app()
-        self.assertEqual(app.style.get(), "Neon Plasma")
+        self.assertEqual(app.style.get(), b.NO_STYLE)
         self.assertEqual(app.png_name.get(), PNG)
         app.png_name.set("Edited.png")
         png, nix = self.folder / "Edited.png", self.source.with_suffix(".nix")
         combo = next(w for w in widgets(app.root) if w.winfo_class() == "TCombobox"
-                     and tuple(w["values"]) == b.STYLES)
-        self.assertEqual(tuple(combo["values"]), b.STYLES)
-        for i, style in enumerate(b.STYLES):
+                     and tuple(w["values"]) == b.STYLE_OPTIONS)
+        self.assertEqual(tuple(combo["values"]), b.STYLE_OPTIONS)
+        for i, style in enumerate(b.STYLE_OPTIONS):
             combo.current(i)
             app.generate_button.invoke()
             if i == 0:
@@ -410,7 +417,7 @@ class Builder(unittest.TestCase):
             # The default display source omits the Src line entirely.
             self.assertNotIn("Src:", layout)
         backups = list(self.folder.glob("*.png.bak-*"))
-        self.assertEqual(len(backups), 5)
+        self.assertEqual(len(backups), 6)
         for path in backups:
             self.assertRegex(path.name, r"\.bak-\d{8}-\d{6}-\d{6}$")
             self.assertEqual(path.read_bytes(), png.read_bytes())
@@ -418,7 +425,7 @@ class Builder(unittest.TestCase):
         app.style.set("Neon Plasma")
         app.generate_button.invoke()
         self.assertEqual(nix.read_bytes(), previous)
-        self.assertEqual(len(list(self.folder.glob("*.bak-*"))), 10)
+        self.assertEqual(len(list(self.folder.glob("*.bak-*"))), 12)
         self.showerror.assert_not_called()
         self.showwarning.assert_not_called()
 

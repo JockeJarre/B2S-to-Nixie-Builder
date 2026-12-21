@@ -59,7 +59,7 @@ class BatchTests(unittest.TestCase):
     def scan(self, folders=None, recursive=True):
         return b.scan_batch(folders or [self.base], recursive, self.stop, self.log.append)
 
-    def generate(self, rows, replace=False, style="Neon Plasma", progress=None, in_file=False):
+    def generate(self, rows, replace=False, style=b.NO_STYLE, progress=None, in_file=False):
         return b.generate_batch(rows, replace, style, b.OMIT_SOURCE, (128, 32), self.stop,
                                 progress or self.log.append, in_file)
 
@@ -126,6 +126,8 @@ class BatchTests(unittest.TestCase):
     def test_defaults_and_six_styles(self):
         self.assertEqual(b.STYLES, ("Neon Plasma", "Red LED", "Green LED", "Yellow LED",
                                     "Generic Plasma", "Generic LED"))
+        self.assertEqual(b.NO_STYLE, "(none)")
+        self.assertEqual(b.STYLE_OPTIONS, (b.NO_STYLE,) + b.STYLES)
         with self.assertRaises(ValueError):
             b.render_layout("test.png", 800, 450, (10,10,320,80), "Legacy VPX")
         before = fingerprint(self.source)
@@ -145,6 +147,15 @@ class BatchTests(unittest.TestCase):
             self.assertEqual([s.strip() for s in text.splitlines() if s.strip().startswith("Style:")],
                              ["Style: " + style])
             self.assertIn("# Style: Legacy VPX (unsupported in VPX 10.9 build 7328)", text)
+        # "(none)" writes no active Style line at all.
+        rows = self.scan()
+        row = rows[0]
+        self.assertEqual(self.generate(rows, True, b.NO_STYLE)[0].status, "Generated")
+        png_path, layout = (self.base / name for name in row.names)
+        text = layout.read_text()
+        self.assertEqual(text, b.render_layout(png_path.name, 800, 450, row.best.rect, b.NO_STYLE))
+        self.assertEqual([s.strip() for s in text.splitlines() if s.strip().startswith("Style:")], [])
+        self.assertIn("# Style: Neon Plasma", text)
         self.assertEqual(fingerprint(self.source), before)
 
     def test_partial_and_full_existing_outputs(self):
@@ -226,7 +237,8 @@ class BatchTests(unittest.TestCase):
         self.assertEqual(fingerprint(backups[0]), before)
         text = self.source.read_text()
         self.assertIn('<DMD Target="ScoreView"', text)
-        self.assertIn('Style="Neon Plasma"', text)
+        # The default style "(none)" leaves no Style attribute behind.
+        self.assertNotIn("Style=", text)
         self.assertIn('Dots="128,32"', text)
         self.assertNotIn("Source=", text)
         # In-file mode never writes sidecar outputs.
@@ -394,7 +406,7 @@ class BatchTests(unittest.TestCase):
         self.assertFalse(batch.window.winfo_viewable())
         app.batch_button.invoke()
         root.update()
-        batch.style.current(2)
+        batch.style.current(3)
         app.dmd_source.set("ctrl://PinMAME/display?id=2")
         with patch.object(messagebox,"askyesno", side_effect=[False, True]) as prompt, \
              patch.object(messagebox,"showinfo") as info, \
