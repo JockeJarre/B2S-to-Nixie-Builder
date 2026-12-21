@@ -18,13 +18,13 @@ In the VPX 10.9 build 7328 source, VPX collects renderers **per output**. It sor
 | Builder with Nixie | A separate PNG and `.nix` combining the picture and live scores | Keep a backglass unchanged, compare layouts or reuse the workflow across a collection |
 | Native B2S overlay | A controller display saved in the backglass definition | Keep the panel and its supported dynamic B2S elements in one renderer |
 
-The project team successfully tested the native overlay in the VPX 10.9 B2S editor. It can avoid a separate artwork copy and retain B2S-driven visual changes. Saving the overlay writes the `.directb2s` definition. Work on a copy if preserving the original matters. The [B2S save code](https://github.com/vpinball/vpinball/blob/01908a0fbcfed59c40bb37f69bade2c36c857fe0/plugins/b2s/B2SServer.cpp#L147-L181) records the target and placement.
+The project team successfully tested the native overlay in the VPX 10.9 B2S editor. It can avoid a separate artwork copy and retain B2S-driven visual changes. Saving the overlay writes the `.directb2s` or `.B2SPro` definition. The [B2S save code](https://github.com/vpinball/vpinball/blob/01908a0fbcfed59c40bb37f69bade2c36c857fe0/plugins/b2s/B2SServer.cpp#L147-L181) records the target and placement. The builder’s opt-in **Save into B2S file** mode performs the same write surgically — only the `<Displays>` section changes, after a verified backup — while its default mode never touches the source.
 
 The builder automates extraction, measurement and layout writing. It leaves renderer selection, monitor placement and controller setup to VPX. Exporting one picture cannot reproduce lamp states, illumination changes or animations.
 
 ## From XML to artwork
 
-`image_nodes` opens the source in binary read mode and feeds 256 KiB chunks to an XML parser. It checks the `DirectB2SData` root and direct `Images` section, ignoring XML namespace prefixes. It builds an in-memory tree. Batch inspection hashes the same input bytes with SHA-256.
+`image_nodes` opens the source in binary read mode and feeds 256 KiB chunks to an XML parser. It checks the `DirectB2SData` root and direct `Images` section, ignoring XML namespace prefixes. It builds an in-memory tree. `.B2SPro` files carry the same structure and are accepted everywhere a `.directb2s` is. Batch inspection hashes the same input bytes with SHA-256.
 
 `picture_candidates` reads image fields from `Value`, `Image` or sufficiently long element text. It strips whitespace and an optional data URI prefix, then strictly decodes Base64. Pillow loads the image and converts it to RGB or RGBA depending on its bands. Images below 16 pixels on either axis are rejected.
 
@@ -80,7 +80,6 @@ This is the output produced by the editor for the [adjusted Orbit Run example](U
 
         - DMD:
             Rect: [182,596,1556,389]
-            Src: ctrl://PinMAME/display?id=0
             # Style: Legacy VPX (unsupported in VPX 10.9 build 7328)
             # Uncomment one supported Style at a time.
             Style: Neon Plasma
@@ -92,9 +91,9 @@ This is the output produced by the editor for the [adjusted Orbit Run example](U
             Size: [128,32]
 ```
 
-`Fit: Contain` preserves the artwork proportions. The first visual fills the layout. The second visual requests PinMAME display 0 and draws its 128 × 32 dots inside a 1556 × 389 rectangle. The source ID and dot dimensions are user settings. The builder does not inspect a ROM to discover them.
+`Fit: Contain` preserves the artwork proportions. The first visual fills the layout. The second visual draws its 128 × 32 dots inside a 1556 × 389 rectangle. The **Display source** pulldown chooses the controller feed. The default `(omit)` writes no `Src` line, and Nixie then binds its automatic default display; any other selection — a standard URI such as `ctrl://PinMAME/display?id=0` or a custom `ctrl://` URI — is written verbatim. Dot dimensions are user settings. The builder does not inspect a ROM to discover them.
 
-The picture uses a literal unquoted `Image` path relative to the layout. The controller uses `Src`. Exactly one supported style is active. The [build 7328 style parser](https://github.com/vpinball/vpinball/blob/01908a0fbcfed59c40bb37f69bade2c36c857fe0/plugins/nixie/NixieLayoutFile.cpp#L342-L363) accepts the six selectable names above and rejects an active `Legacy VPX`.
+The picture uses a literal unquoted `Image` path relative to the layout. The controller uses `Src` when a source is selected. Exactly one supported style is active. The [build 7328 style parser](https://github.com/vpinball/vpinball/blob/01908a0fbcfed59c40bb37f69bade2c36c857fe0/plugins/nixie/NixieLayoutFile.cpp#L342-L363) accepts the six selectable names above and rejects an active `Legacy VPX`.
 
 ### Naming and lookup order
 
@@ -126,4 +125,6 @@ The writer restricts output names to sibling PNG and Nixie files. It rejects uns
 
 For approved replacements, the writer exclusively creates timestamped backups, flushes them and compares SHA-256 digests against the originals. It stages both new files in the destination folder and rechecks output state before installation. If the second installation fails, it attempts to undo its own PNG change. The two-file operation is not an atomic filesystem transaction. Keep backups until you verify playback.
 
-There are no changes to VPX configuration, plugin binaries, ROMs, scripts or the source backglass.
+The opt-in **Save into B2S file** mode modifies the source on purpose. It decodes the document while remembering its encoding (UTF-8 with or without BOM, UTF-16), then replaces only the `<DMD>` children of `<Displays>` with a targeted text rewrite — no XML re-serialization — so the embedded base64 artwork and every other byte stay byte-identical. The result is validated with an XML parse before a SHA-256-verified timestamped backup is installed via a temp file and rename. Non-UTF-8 documents are refused for in-file writes; batch preview still works. Batch skips files whose `<Displays>` section already carries entries. The B2S-Pro plugin itself refuses to write into `.B2SPro` files; this builder saves into both extensions.
+
+Outside that opt-in mode there are no changes to VPX configuration, plugin binaries, ROMs, scripts or the source backglass.

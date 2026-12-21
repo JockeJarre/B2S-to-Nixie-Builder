@@ -4,6 +4,7 @@ import base64
 import hashlib
 import io
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -52,9 +53,21 @@ class Builder(unittest.TestCase):
         self.source = self.folder / (TITLE + ".directb2s")
         make_file(self.source)
         self.original = self.source.read_bytes()
+        # In-file save tests change the source on purpose; they verify the
+        # change is surgical themselves. Every other test must leave it alone.
+        self.source_written = False
 
     def tearDown(self):
-        self.assertEqual(self.original, self.source.read_bytes())
+        if not self.source_written:
+            self.assertEqual(self.original, self.source.read_bytes())
+
+    def write_displays(self, dmd='<DMD Target="ScoreView" Source="ctrl://PinMAME/display?id=3" '
+                                 'X="100" Y="70" W="600" H="150" Style="Red LED" Dots="64,16"/>'):
+        """Give the fixture file an authored <Displays> section."""
+        self.source_written = True
+        text = self.source.read_text()
+        self.source.write_text(text.replace("</DirectB2SData>",
+                                            f"<Displays>{dmd}</Displays></DirectB2SData>"))
 
     def test_names_and_conflicts(self):
         self.assertEqual(b.suggest_png_name(self.source), PNG)
@@ -122,7 +135,7 @@ class Builder(unittest.TestCase):
 
     def test_cli(self):
         args = [sys.executable, "-B", b.__file__, str(self.source), "--rect", "10", "15", "320", "80",
-                "--display-id", "1", "--dots", "64", "16", "--image", "BackglassImage"]
+                "--source", "ctrl://PinMAME/display?id=1", "--dots", "64", "16", "--image", "BackglassImage"]
         def run(*flags):
             return subprocess.run(args + list(flags), capture_output=True, text=True)
         first = run()
@@ -134,6 +147,127 @@ class Builder(unittest.TestCase):
         self.assertNotEqual(run().returncode, 0)
         self.assertIn("Replaced " + PNG, run("--backup-existing").stdout)
         self.assertEqual(len(list(self.folder.glob("*.bak-*"))), 2)
+
+    def test_cli_b2spro(self):
+        pro = self.folder / "Nested" / "Table.B2SPro"
+        pro.parent.mkdir()
+        shutil.copyfile(self.source, pro)
+        done = subprocess.run([sys.executable, "-B", b.__file__, str(pro),
+                               "--rect", "10", "15", "320", "80"], capture_output=True, text=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertTrue((pro.parent / "Table_FullDMD-Nixie.png").is_file())
+        self.assertTrue(pro.with_suffix(".nix").is_file())
+        self.assertEqual(self.original, self.source.read_bytes())
+        bad = self.folder / "notes.txt"
+        bad.write_text("hello")
+        rejected = subprocess.run([sys.executable, "-B", b.__file__, str(bad),
+                                   "--rect", "1", "1", "10", "10"], capture_output=True, text=True)
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertIn(".directb2s or .B2SPro", rejected.stderr)
+
+    def test_overlay_helpers(self):
+        pics = b.picture_candidates(self.source)
+        self.assertEqual([p.element_name for p in pics], ["DMDImage", "BackglassImage"])
+        self.assertEqual(b.overlay_target("DMDImage"), "ScoreView")
+        self.assertEqual(b.overlay_target("DMDOffImage"), "ScoreView")
+        self.assertEqual(b.overlay_target("BackglassImage"), "Backglass")
+        self.assertEqual(b.overlay_image_index(pics, "ScoreView"), 0)
+        self.assertEqual(b.overlay_image_index(pics, "Backglass"), 1)
+        self.assertIsNone(b.overlay_image_index(pics[:1], "Backglass"))
+        self.assertEqual(b.overlay_view_dims(pics, "ScoreView"), (800, 600))
+        self.assertEqual(b.overlay_view_dims(pics, "Backglass"), (1920, 1080))
+        self.assertIsNone(b.overlay_view_dims(pics[:1], "Backglass"))
+        self.assertEqual(b.scale_rect((100, 60, 400, 80), 800, 600, 1600, 1200), (200, 120, 800, 160))
+        self.assertEqual(b.scale_rect((1, 2, 3, 4), 800, 600, 800, 600), (1, 2, 3, 4))
+        element = b.overlay_dmd_element("ScoreView", (10, 20, 300, 80), "Red LED", b.OMIT_SOURCE, (64, 16))
+        # The plugin omits Source for the default display.
+        self.assertEqual(element, '<DMD Target="ScoreView" X="10" Y="20" W="300" H="80" '
+                                  'Style="Red LED" Dots="64,16"/>')
+        element = b.overlay_dmd_element("Backglass", (1, 2, 3, 4), "Green LED",
+                                        "ctrl://PinMAME/display?id=7", (128, 32))
+        self.assertIn('Source="ctrl://PinMAME/display?id=7"', element)
+        for bad in (("Legacy VPX", b.OMIT_SOURCE), ("Neon Plasma", "http://example.com")):
+            with self.assertRaises(ValueError):
+                b.overlay_dmd_element("ScoreView", (1, 2, 3, 4), bad[0], bad[1], (64, 16))
+        # Source validation: empty and the sentinel mean "plugin default",
+        # everything else must be a plain ctrl:// controller URI.
+        self.assertEqual(b.validate_source(""), b.OMIT_SOURCE)
+        self.assertEqual(b.validate_source(b.OMIT_SOURCE), b.OMIT_SOURCE)
+        self.assertEqual(b.validate_source("ctrl://FlexDMD/display?id=0"), "ctrl://FlexDMD/display?id=0")
+        for bad in ("http://example.com", "ctrl://a b", "ctrl://a<b>", "ctrl://" + "x" * 200):
+            with self.assertRaises(ValueError):
+                b.validate_source(bad)
+        # The .nix layout omits Src for the default display and carries any
+        # other URI verbatim.
+        layout = b.render_layout("t.png", 800, 450, (0, 0, 800, 200), "Red LED")
+        self.assertNotIn("Src:", layout)
+        layout = b.render_layout("t.png", 800, 450, (0, 0, 800, 200), "Red LED", "ctrl://default/seg?id=2")
+        self.assertIn("Src: ctrl://default/seg?id=2", layout)
+
+    def test_saved_overlay_prefill(self):
+        self.write_displays()
+        app = self.app()
+        app.root.update()
+        self.check_box(app, (100, 70, 600, 150))
+        self.assertEqual(app.style.get(), "Red LED")
+        self.assertEqual((app.dots_x.get(), app.dots_y.get()), ("64", "16"))
+        self.assertEqual(app.dmd_source.get(), "ctrl://PinMAME/display?id=3")
+        self.assertIn("Loaded the overlay", app.status.get())
+        # Auto-detect must still work after a saved load.
+        app.auto_detect()
+        app.root.update()
+        self.check_box(app, (100, 70, 600, 150))
+        self.assertIn("Candidate 1/2", app.status.get())
+
+    def test_saved_overlay_bad_rect_falls_back(self):
+        self.write_displays('<DMD Target="ScoreView" X="-5" Y="70" W="600" H="150"/>')
+        app = self.app()
+        app.root.update()
+        self.check_box(app, (100, 70, 600, 150))
+        self.assertIn("The saved rectangle was unusable.", app.status.get())
+
+    def test_gui_save_into_b2s(self):
+        app = self.app()
+        self.source_written = True
+        self.assertEqual(app.generate_button.cget("text"), "Generate PNG + .nix")
+        # Refusing the confirmation leaves the file untouched.
+        self.askyesno.return_value = False
+        app.output_mode.set("b2s")
+        app.update_mode()
+        self.assertEqual(app.generate_button.cget("text"), "Save into B2S file")
+        app.generate_button.invoke()
+        app.root.update()
+        self.assertIn("Write the DMD overlay", self.askyesno.call_args.args[1])
+        self.assertEqual(self.original, self.source.read_bytes())
+        self.assertEqual(list(self.folder.iterdir()), [self.source])
+        self.notify.assert_not_called()
+        # Accepting writes the overlay and a verified backup.
+        self.askyesno.return_value = True
+        app.generate_button.invoke()
+        app.root.update()
+        self.notify.assert_called_once_with(True)
+        backups = [p for p in self.folder.iterdir() if ".bak-" in p.name]
+        self.assertEqual(len(backups), 1)
+        self.assertEqual(backups[0].read_bytes(), self.original)
+        text = self.source.read_text()
+        self.assertIn('<DMD Target="ScoreView" X="100" Y="70" W="600" H="150" '
+                      'Style="Neon Plasma" Dots="128,32"/>', text)
+        # Everything outside the new <Displays> section is byte-identical.
+        original_text = self.original.decode()
+        head = original_text[:original_text.index("</DirectB2SData>")]
+        self.assertTrue(text.startswith(head))
+        self.assertTrue(text.endswith("</DirectB2SData>"))
+        self.assertIn("<Displays>", text)
+        self.assertEqual([p.name for p in self.folder.iterdir()
+                          if p.suffix in (".png", ".nix")], [])
+        self.assertIn("Saved the overlay", app.status.get())
+        # PNG/.nix mode still works afterwards and never touches the source.
+        app.output_mode.set("files")
+        app.update_mode()
+        app.generate_button.invoke()
+        app.root.update()
+        self.assertTrue((self.folder / PNG).is_file())
+        self.assertEqual(len(list(self.folder.glob("*.bak-*"))), 1)
 
     def app(self, dpi=96):
         root = tk.Tk()
@@ -147,6 +281,10 @@ class Builder(unittest.TestCase):
             dialog = patch.object(messagebox, name, return_value=True)
             setattr(self, name, dialog.start())
             self.addCleanup(dialog.stop)
+        # Never let a test run beep through the speakers.
+        speaker = patch.object(b, "notify")
+        self.notify = speaker.start()
+        self.addCleanup(speaker.stop)
         with patch.object(tk, "Tk", return_value=root):
             app = b.create_app()
         root.geometry("930x580")
@@ -248,7 +386,8 @@ class Builder(unittest.TestCase):
         self.assertEqual(app.png_name.get(), PNG)
         app.png_name.set("Edited.png")
         png, nix = self.folder / "Edited.png", self.source.with_suffix(".nix")
-        combo = next(w for w in widgets(app.root) if w.winfo_class() == "TCombobox" and w != app.source_menu)
+        combo = next(w for w in widgets(app.root) if w.winfo_class() == "TCombobox"
+                     and tuple(w["values"]) == b.STYLES)
         self.assertEqual(tuple(combo["values"]), b.STYLES)
         for i, style in enumerate(b.STYLES):
             combo.current(i)
@@ -265,9 +404,11 @@ class Builder(unittest.TestCase):
             lines = [line.strip() for line in layout.splitlines() if "Style:" in line]
             self.assertEqual(lines[0], "# Style: Legacy VPX (unsupported in VPX 10.9 build 7328)")
             self.assertEqual(lines[1:], [("" if alt == style else "# ") + "Style: " + alt for alt in b.STYLES])
-            for line in ("Image: ./Edited.png", "Src: ctrl://PinMAME/display?id=0", "Size: [128,32]",
+            for line in ("Image: ./Edited.png", "Size: [128,32]",
                          "Rect: [0,0,800,600]", "Rect: [100,70,600,150]", "Fit: Contain"):
                 self.assertIn(line, layout)
+            # The default display source omits the Src line entirely.
+            self.assertNotIn("Src:", layout)
         backups = list(self.folder.glob("*.png.bak-*"))
         self.assertEqual(len(backups), 5)
         for path in backups:

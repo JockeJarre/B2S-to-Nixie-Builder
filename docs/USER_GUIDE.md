@@ -19,7 +19,7 @@ Get-FileHash -Algorithm SHA256 -LiteralPath .\B2S-to-Nixie-Builder-v1.1.0.zip
 
 ## Choose the artwork
 
-Close the table before replacing any files. Click **Open .directb2s…** and choose the backglass in the table folder. Opening the file, selecting another image and moving the rectangle leave the folder untouched.
+Close the table before replacing any files. Click **Open B2S file…** and choose the `.directb2s` or `.B2SPro` backglass in the table folder. Both extensions carry the same XML structure. Opening the file, selecting another image and moving the rectangle leave the folder untouched.
 
 ![Orbit Run with DMDImage selected and the automatic green rectangle](images/editor.png)
 
@@ -56,9 +56,9 @@ The result is **182, 596, 1556, 389**. These values are specific to this demonst
 ## Choose a style and generate
 
 1. Under **Nixie DMD style**, select Neon Plasma (default), Red LED, Green LED, Yellow LED, Generic Plasma or Generic LED. The editor shows the placement. The live style appears in VPX.
-2. Check **PinMAME display ID / dot matrix**. ID `0` and `128 × 32` are starting values. They describe the controller’s dots. The larger W and H values above describe how much artwork the dots cover.
+2. Check **Display source** and **Dot matrix**. `(omit)` lets VPX bind the table’s default display; it is the recommended starting point. The pulldown also lists the standard controller URIs — `ctrl://default/display`, VPMU, Serum, PinMAME, FlexDMD and segment displays — and accepts any custom `ctrl://` URI you type. `128 × 32` dots describe a conventional DMD controller. The larger W and H values above describe how much artwork the dots cover.
 3. Scroll down the settings panel if necessary. Check **PNG artwork** and **Nixie layout**. Keep the PNG name free of spaces. Prefer a stable layout name that matches the table folder. Read any naming warning before continuing.
-4. Click **Generate PNG + .nix**. If asked about replacement, choose **No** to keep existing files. Choose **Yes** only when you intend to replace them after backup.
+4. Choose the output mode in the bottom bar. **PNG + .nix** creates the sidecar pair described below; **Save into B2S file** writes the overlay into the backglass itself (see [Save into the B2S file](#save-into-the-b2s-file)). Then click the button — **Generate PNG + .nix** or **Save into B2S file**. If asked about replacement, choose **No** to keep existing files. Choose **Yes** only when you intend to replace them after backup.
 
 ![Successful generation with the two output names in the editor and the confirmation in the bottom bar](images/generated.png)
 
@@ -70,7 +70,19 @@ Orbit Run (2026).nix
 Orbit_Run_2026_FullDMD-Nixie.png
 ```
 
-The PNG contains the background at full resolution. The green guide and live scores are absent from the image. The [matching layout](TECHNICAL.md#generated-layout) tells Nixie where to draw the scores.
+The PNG contains the background at full resolution. The green guide and live scores are absent from the image. The [matching layout](TECHNICAL.md#generated-layout) tells Nixie where to draw the scores. A chime plays when generation finishes, so you can hear it from another room.
+
+## Save into the B2S file
+
+Select **Save into B2S file** in the bottom bar to write the DMD overlay into the backglass itself instead of creating sidecar files. This is the only mode that changes the original, so the builder asks for confirmation first.
+
+- Only the `<Displays>` section is rewritten. Every other byte — including the embedded base64 artwork — stays untouched, and the file’s original encoding (UTF-8 or UTF-16) is preserved.
+- A SHA-256-verified backup such as `Table.directb2s.bak-20261221-153000-123456` is created before the file is replaced. To undo, set the backup aside and copy it back under its original name.
+- The rectangle is stored in the selected image’s pixels and scaled to the target view’s artwork dimensions when they differ. DMD-family images target `ScoreView`; `BackglassImage` targets `Backglass`.
+- If the file already defines a `<DMD>` overlay, the editor loads its rectangle, style, dots and source as the starting point. Auto-detect still works.
+- In batch mode, the same output choice applies. Files whose `<Displays>` section already carries entries are **Skipped** with a reason; every other write gets the same verified backup.
+
+Note that the B2S-Pro plugin itself refuses to write into `.B2SPro` files. This builder can save into both `.directb2s` and `.B2SPro` files.
 
 ## Test in VPX
 
@@ -81,7 +93,7 @@ The PNG contains the background at full resolution. The green guide and live sco
 
 ## Process several tables
 
-Start with a small group that uses the same PinMAME display and dot dimensions. Finish any unsaved single-table edits before opening another table.
+Start with a small group that uses the same display source and dot dimensions. Finish any unsaved single-table edits before opening another table.
 
 1. Click **Batch Processing**. Click **Add Folder** once per folder. For a whole Tables directory, add the parent and check **Include subfolders**. **Remove** changes only the list.
 2. Click **Scan**. Overlapping roots are handled once. Scanning writes no files. Select a row for its full path and proposed filenames. Scroll right for additional columns.
@@ -101,11 +113,11 @@ Select the row and choose **Open in Editor**, or double-click it. Choose the int
 
 ### Generate and check results
 
-1. Check the style, display ID and dot dimensions. The editor and batch window share these settings. The entire batch uses one set.
+1. Check the style, display source and dot dimensions, and the **PNG + .nix** / **Save into B2S file** output mode. The editor and batch window share these settings. The entire batch uses one set. In-file mode never writes sidecar outputs, skips files that already contain authored `<Displays>` entries and backs up each file before writing.
 2. Leave **Replace existing outputs with backups** off to protect any table with either output present. If replacement is intentional, enable it and recheck which rows become Ready. This applies to all eligible rows, not just the selected row.
 3. Click **Generate Ready Items**. Check the table count and any replacement count before approving. Uncertain rows remain outside automatic generation.
-4. **Cancel** lets the current file finish. Completed files stay in place. A cancelled scan must be repeated. Review the counts of Generated, Skipped, Failed and Needs Review items, then select any row for details. Rescan before generating another batch.
+4. **Cancel** lets the current file finish. Completed files stay in place. A cancelled scan must be repeated. A chime plays when the run finishes. Review the counts of Generated, Skipped, Saved, Failed and Needs Review items, then select any row for details. Rescan before generating another batch.
 
 ## Restore previous files
 
-Close the table. Set aside the generated PNG and layout. For each file that previously existed, find the matching backup, for example `Orbit Run (2026).nix.bak-YYYYMMDD-HHMMSS-ffffff`. Copy it back under its original name by removing the entire `.bak-…` suffix from the copy. Restore matching versions together. If neither file existed before, setting aside the pair reverses generation. The original backglass needs no restoration.
+Close the table. Set aside the generated PNG and layout. For each file that previously existed, find the matching backup, for example `Orbit Run (2026).nix.bak-YYYYMMDD-HHMMSS-ffffff`. Copy it back under its original name by removing the entire `.bak-…` suffix from the copy. Restore matching versions together. If neither file existed before, setting aside the pair reverses generation. In PNG + .nix mode the original backglass needs no restoration; an in-file save reverses from the backglass’s own `.bak-…` copy.

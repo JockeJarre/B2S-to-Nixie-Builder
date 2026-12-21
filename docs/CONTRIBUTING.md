@@ -9,7 +9,7 @@ Start with the [troubleshooting guide](TROUBLESHOOTING.md). If you can reproduce
 - Builder version, Windows version and display scaling. Include Python and Pillow versions for startup or image problems.
 - The shortest sequence of steps, what you expected and what happened. Paste the exact error after removing private paths.
 - For detection issues, include image dimensions, expected and detected rectangles, and the batch reason if available.
-- For playback issues, include the VPX build, renderer, PinMAME display ID and dot dimensions. Mention whether the exported PNG looks correct on its own.
+- For playback issues, include the VPX build, renderer, display source and dot dimensions. Mention whether the exported PNG looks correct on its own.
 
 Use a synthetic example where possible. Keep ROMs, commercial images, backglasses, table files, personal configurations and credentials out of public issues and pull requests. Check screenshots for usernames and paths.
 

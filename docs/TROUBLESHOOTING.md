@@ -36,7 +36,7 @@ If pip cannot reach its package index, check network access and your environment
 | Actual display | If the PNG is correct but the entire panel looks wrong, check the active layout and the aspect ratio of the ScoreView output. `Fit: Contain` may leave margins. |
 | Moving lights | An animated B2S presentation becomes a single still image in this layout. Consider the [native B2S alternative](TECHNICAL.md#choosing-between-nixie-and-native-b2s) when lighting matters. |
 
-If opening a backglass fails, check that it is a readable `.directb2s` XML file with usable embedded images. A file in another format, including a `.B2SPro` project, cannot be converted by changing its extension.
+If opening a backglass fails, check that it is a readable `.directb2s` or `.B2SPro` XML file with usable embedded images. Both extensions carry the same `DirectB2SData` structure. A file in another format cannot be converted by changing its extension.
 
 ## The opening is wrong or detection fails
 
@@ -49,7 +49,7 @@ An empty or invalid selection prevents generation. Enter four whole numbers. Wid
 ## Artwork appears but scores are missing
 
 1. **Check the table.** Does the ROM normally run and provide a dot matrix display? A segmented display or a different controller may need a different layout.
-2. **Check the source.** The default `Src: ctrl://PinMAME/display?id=0` expects PinMAME display 0. A multi-display table may expose a different ID. Use the display documented for that table.
+2. **Check the source.** The default `(omit)` writes no `Src` line and Nixie binds the table’s automatic default display. A multi-display table or a non-DMD screen may need an explicit source such as `ctrl://PinMAME/display?id=1`, `ctrl://VPMU/display?id=0` or a segment URI. Use the display documented for that table.
 3. **Check dot dimensions.** A conventional display may use `Size: [128,32]`. These are controller dots. Keep the artwork-sized rectangle in `Rect`.
 4. **Check the style.** Build 7328 rejects an active `Style: Legacy VPX`. Leave it commented and use exactly one supported style, such as `Style: Neon Plasma`. Regenerate older layouts after backing up any edits.
 5. **Check playback.** Reopen the table and observe an actual score change. The builder preview never connects to a running ROM.

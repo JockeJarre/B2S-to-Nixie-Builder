@@ -2,6 +2,14 @@
 
 [Home](../README.md) · [Releases](https://github.com/RedboneLabs/B2S-to-Nixie-Builder/releases)
 
+## Unreleased
+
+- Accept `.B2SPro` files in addition to `.directb2s`; both carry the same `DirectB2SData` XML.
+- Added an optional **Save into B2S file** mode to the editor and batch. It rewrites only the `<Displays>` section, preserves every other byte and the file’s encoding, and installs a SHA-256-verified timestamped backup before replacing the file. Batch skips files whose `<Displays>` section already carries entries.
+- Replaced the numeric PinMAME display ID with a **Display source** pulldown. It offers the standard controller URIs (default, VPMU, Serum, PinMAME, FlexDMD, segment), accepts custom `ctrl://` URIs, and defaults to `(omit)` so the plugins bind the automatic display.
+- The editor loads an existing `<DMD>` overlay — rectangle, style, dots and source — as its starting point; auto-detect still works.
+- Added an audible completion chime for batch runs and editor exports/saves.
+
 ## v1.1.0
 
 First public GitHub release.

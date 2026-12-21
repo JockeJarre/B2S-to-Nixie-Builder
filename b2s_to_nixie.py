@@ -1,15 +1,21 @@
 #!/usr/bin/env python3
-"""Create a Nixie picture + DMD layout from an UNMODIFIED directb2s file.
+"""Create a Nixie picture + DMD layout, or an in-file DMD overlay, from a B2S file.
 
-GUI workflow: choose a directb2s, select its embedded artwork, draw a scoring
-rectangle, and export a PNG and .nix beside the table. Requires Pillow and Tkinter.
+GUI workflow: choose a .directb2s or .B2SPro backglass, select its embedded
+artwork, draw a scoring rectangle, and export a PNG and .nix beside the table
+or save the overlay into the B2S file itself. Requires Pillow and Tkinter.
 
-The source .directb2s is opened read-only and is never written to.
+The PNG/.nix mode never writes to the source file. The in-file mode mirrors
+the B2S plugin's own save: only the <DMD> children of the file's <Displays>
+element are rewritten, every other byte is preserved, and a verified backup
+is made before the file is changed.
 """
 from __future__ import annotations
 
 import argparse
 import base64
+import codecs
+from functools import partial
 import hashlib
 import queue
 import threading
@@ -22,6 +28,7 @@ from pathlib import Path
 import shutil
 import sys
 import tempfile
+import time
 from datetime import datetime
 import xml.etree.ElementTree as ET
 
@@ -34,11 +41,74 @@ except ImportError as exc:
 MIN_SIDE = 4
 BATCH_MIN_SCORE = 0.85
 
+# .B2SPro files carry the same DirectB2SData XML as .directb2s files.
+B2S_SUFFIXES = (".directb2s", ".b2spro")
+
 # Build 7328 accepts exactly these DMD styles.
 STYLES = (
     "Neon Plasma", "Red LED", "Green LED",
     "Yellow LED", "Generic Plasma", "Generic LED",
 )
+
+# Display source selections, mirroring the standard controller URIs offered by
+# companion tools such as Quixie. "(omit)" keeps the plugin's automatic binding:
+# B2S <DMD> records then carry no Source attribute and Nixie layouts no Src
+# line (the Nixie plugin itself defaults DMD visuals to ctrl://default/display).
+# The comboboxes stay editable so any other ctrl:// endpoint can be typed in.
+OMIT_SOURCE = "(omit)"
+SOURCE_OPTIONS = (
+    OMIT_SOURCE,
+    "ctrl://default/display",
+    "ctrl://VPMU/display?id=0",
+    "ctrl://VPMU/display?id=1",
+    "ctrl://Serum/display?id=0",
+    "ctrl://Serum/display?id=1",
+    "ctrl://PinMAME/display?id=0",
+    "ctrl://FlexDMD/display?id=0",
+    "ctrl://default/seg?id=0",
+)
+
+
+def validate_source(uri: str) -> str:
+    """Check a display source selection; returns the URI or the omit sentinel.
+
+    An empty field and the sentinel both mean "let the plugin bind the default
+    display"; anything else must be a plain ctrl:// controller URI.
+    """
+    uri = (uri or "").strip()
+    if not uri or uri == OMIT_SOURCE:
+        return OMIT_SOURCE
+    if not uri.startswith("ctrl://"):
+        raise ValueError("The display source must start with ctrl://, "
+                         "for example ctrl://PinMAME/display?id=0")
+    if len(uri) > 200 or re.search(r"""[\s"'<>]""", uri):
+        raise ValueError("The display source must not contain whitespace, quotes "
+                         "or angle brackets, and must stay below 200 characters")
+    return uri
+
+
+def is_b2s_file(path: Path) -> bool:
+    return path.suffix.lower() in B2S_SUFFIXES
+
+
+def notify(ok: bool = True) -> None:
+    """Audible cue when finished work completes, loud enough to hear from
+    another room. Uses the Windows speaker beep in a daemon thread so the UI
+    never stalls; silently does nothing where no speaker is available."""
+    try:
+        import winsound
+    except ImportError:
+        return
+    pattern = (((880, 160), (1175, 160), (1568, 280)) if ok
+               else ((392, 380), (262, 560)))
+    def play():
+        for freq, ms in pattern:
+            try:
+                winsound.Beep(freq, ms)
+            except RuntimeError:
+                return
+            time.sleep(0.05)
+    threading.Thread(target=play, daemon=True).start()
 
 
 @dataclass
@@ -336,12 +406,13 @@ def validate_filename(name: str, suffix: str) -> None:
 
 def render_layout(png_name: str, width: int, height: int,
                   rect: tuple[int, int, int, int], style: str,
-                  display_id: int = 0, dots: tuple[int, int] = (128, 32)) -> str:
+                  source_uri: str = OMIT_SOURCE, dots: tuple[int, int] = (128, 32)) -> str:
     validate_rect(rect, width, height)
     if style not in STYLES:
         raise ValueError(f"Unsupported style selection: {style}")
-    if display_id < 0 or dots[0] < 1 or dots[1] < 1:
-        raise ValueError("Invalid PinMAME DMD display ID or dot dimensions")
+    source_uri = validate_source(source_uri)
+    if dots[0] < 1 or dots[1] < 1:
+        raise ValueError("Invalid dot dimensions")
     x, y, w, h = rect
     validate_filename(png_name, ".png")
     # Build 7328 reads the entire Image value literally, including any quotes.
@@ -365,15 +436,193 @@ def render_layout(png_name: str, width: int, height: int,
         f"            Image: {image_path}\n\n"
         "        - DMD:\n"
         f"            Rect: [{x},{y},{w},{h}]\n"
-        f"            Src: ctrl://PinMAME/display?id={display_id}\n"
-        f"{styles_section}"
-        f"            Size: [{dots[0]},{dots[1]}]\n"
+        + ("" if source_uri == OMIT_SOURCE else f"            Src: {source_uri}\n")
+        + f"{styles_section}"
+        + f"            Size: [{dots[0]},{dots[1]}]\n"
     )
 
 
 def suggest_nix_name(source: Path) -> str:
     # Never substitute a versioned VPX stem for the original backglass name.
     return source.stem + ".nix"
+
+
+def overlay_target(element_name: str) -> str:
+    """Backglass art receives a Backglass overlay; DMD-family art a ScoreView one."""
+    return "Backglass" if "backglass" in element_name.lower() else "ScoreView"
+
+
+def overlay_image_index(pictures: list[PictureCandidate], target: str):
+    """Index of the artwork the plugin shows for the target view, or None.
+
+    Mirrors the plugin's own views: ScoreView shows DMDImage, Backglass shows
+    BackglassImage, falling back to BackglassOffImage/BackglassOnImage.
+    """
+    names = (("dmdimage",) if target == "ScoreView"
+             else ("backglassimage", "backglassoffimage", "backglassonimage"))
+    for name in names:
+        for i, pic in enumerate(pictures):
+            if pic.element_name.lower() == name:
+                return i
+    return None
+
+
+def overlay_view_dims(pictures: list[PictureCandidate], target: str):
+    """Dimensions of the artwork the plugin renders the target view on, or None."""
+    index = overlay_image_index(pictures, target)
+    return (pictures[index].width, pictures[index].height) if index is not None else None
+
+
+def scale_rect(rect: tuple[int, int, int, int], src_w: int, src_h: int,
+               dst_w: int, dst_h: int) -> tuple[int, int, int, int]:
+    """Map a rectangle between two artwork pixel spaces; identity when equal."""
+    x, y, w, h = rect
+    if (src_w, src_h) == (dst_w, dst_h):
+        return rect
+    return (round(x * dst_w / src_w), round(y * dst_h / src_h),
+            round(w * dst_w / src_w), round(h * dst_h / src_h))
+
+
+def overlay_dmd_element(target: str, rect: tuple[int, int, int, int], style: str,
+                        source_uri: str, dots: tuple[int, int]) -> str:
+    """One <DMD> overlay record, in the attribute order the plugin itself writes.
+
+    Like the plugin's WriteDisplays, Source is omitted for the automatic
+    default display; any other controller URI is written verbatim.
+    """
+    if style not in STYLES:
+        raise ValueError(f"Unsupported style selection: {style}")
+    source_uri = validate_source(source_uri)
+    if dots[0] < 1 or dots[1] < 1:
+        raise ValueError("Invalid dot dimensions")
+    x, y, w, h = rect
+    attrs = [f'Target="{target}"']
+    if source_uri != OMIT_SOURCE:
+        attrs.append(f'Source="{source_uri}"')
+    attrs += [f'X="{x}"', f'Y="{y}"', f'W="{w}"', f'H="{h}"',
+              f'Style="{style}"', f'Dots="{dots[0]},{dots[1]}"']
+    return "<DMD " + " ".join(attrs) + "/>"
+
+
+_DISPLAYS_RE = re.compile(r"<Displays\b[^>]*?>.*?</Displays>", re.DOTALL)
+_DISPLAYS_EMPTY_RE = re.compile(r"""<Displays\b((?:[^>"']|"[^"]*"|'[^']*')*?)\s*/>""")
+_DMD_CHILD_RE = re.compile(
+    r"""<DMD\b(?:[^>"']|"[^"]*"|'[^']*')*?(?:/>|>.*?</DMD>)""", re.DOTALL)
+_DMD_ATTR_RE = re.compile(r"""([A-Za-z_][\w.-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')""")
+
+
+def read_existing_displays(text: str):
+    """Inspect a B2S document's <Displays> section.
+
+    Returns (has_authored_children, attributes_of_the_first_DMD_child).
+    has_authored_children is True when <Displays> carries any child element,
+    meaning somebody already configured overlays in this file. The attribute
+    dict is None unless a first <DMD> child exists; its keys are lower-cased.
+    """
+    match = _DISPLAYS_RE.search(text)
+    if match is None:
+        return False, None
+    section = match.group(0)
+    body = section[section.index(">") + 1:section.rindex("</Displays>")]
+    if not body.strip():
+        return False, None
+    dmd = _DMD_CHILD_RE.search(body)
+    if dmd is None:
+        return True, None
+    attrs = {}
+    for found in _DMD_ATTR_RE.finditer(dmd.group(0)):
+        name, double, single = found.group(1), found.group(2), found.group(3)
+        attrs[name.lower()] = double if double is not None else single
+    return True, attrs
+
+
+def read_b2s_text(path: Path):
+    """Decode a B2S file, remembering its encoding so the rewrite stays loss-less."""
+    data = path.read_bytes()
+    if data.startswith(codecs.BOM_UTF8):
+        return data.decode("utf-8-sig"), "utf-8", codecs.BOM_UTF8
+    for bom, codec in ((codecs.BOM_UTF16_LE, "utf-16-le"), (codecs.BOM_UTF16_BE, "utf-16-be")):
+        if data.startswith(bom):
+            text = data.decode(codec)
+            return text[1:] if text.startswith("\ufeff") else text, codec, bom
+    try:
+        return data.decode("utf-8"), "utf-8", b""
+    except UnicodeDecodeError as exc:
+        raise ValueError("Only UTF-8 B2S files can be edited in place.") from exc
+
+
+def rewrite_displays(text: str, element: str) -> str:
+    """Replace only the <DMD> children of <Displays>; every other byte is preserved.
+
+    Mirrors the plugin's WriteDisplays: previously authored <DMD> children are
+    dropped, children of other display kinds are kept, and a missing
+    <Displays> element is appended at the end of the root.
+    """
+    newline = "\r\n" if "\r\n" in text else "\n"
+    match = _DISPLAYS_RE.search(text)
+    if match:
+        section = match.group(0)
+        open_end = section.index(">") + 1
+        close = section.rindex("</Displays>")
+        body = _DMD_CHILD_RE.sub("", section[open_end:close])
+        section = (section[:open_end] + newline + "        " + element
+                   + body + "</Displays>")
+        return text[:match.start()] + section + text[match.end():]
+    empty = _DISPLAYS_EMPTY_RE.search(text)
+    if empty:
+        section = (f"<Displays{empty.group(1)}>{newline}        {element}"
+                   f"{newline}    </Displays>")
+        return text[:empty.start()] + section + text[empty.end():]
+    try:
+        close = text.rindex("</DirectB2SData>")
+    except ValueError as exc:
+        raise ValueError("The B2S file has no root element to add <Displays> to.") from exc
+    head = text[:close].rstrip()
+    trailing = text[:close][len(head):]
+    indent = trailing[trailing.rfind("\n") + 1:] if "\n" in trailing else ""
+    block = (f"{newline}{indent}<Displays>{newline}{indent}  {element}"
+             f"{newline}{indent}</Displays>")
+    return head + block + newline + text[close:]
+
+
+def save_into_b2s(source: Path, picture: PictureCandidate,
+                  rect: tuple[int, int, int, int], target: str,
+                  view_dims: tuple[int, int] | None, style: str,
+                  source_uri: str, dots: tuple[int, int]) -> Path:
+    """Write the DMD overlay into the B2S file itself and return its backup path.
+
+    The rectangle is given in the selected image's pixels and mapped onto the
+    target view's artwork. Only the <Displays>/<DMD> section changes; the rest
+    of the file (including the embedded base64 images) is preserved byte for
+    byte. The original is backed up and verified before the new content is
+    installed atomically.
+    """
+    if not is_b2s_file(source):
+        raise ValueError("Only .directb2s and .B2SPro files can be edited in place.")
+    if source.is_symlink():
+        raise ValueError(f"Refusing linked B2S file {source.name}")
+    state = output_state(source)
+    if state is None:
+        raise FileNotFoundError(str(source))
+    text, codec, bom = read_b2s_text(source)
+    view_w, view_h = view_dims or (picture.width, picture.height)
+    scaled = scale_rect(rect, picture.width, picture.height, view_w, view_h)
+    validate_rect(scaled, view_w, view_h)
+    element = overlay_dmd_element(target, scaled, style, source_uri, dots)
+    updated = rewrite_displays(text, element)
+    probe = re.sub(r"\A\s*<\?xml[^>]*\?>", "", updated, count=1)
+    try:
+        ET.fromstring(probe)
+    except ET.ParseError as exc:
+        raise ValueError(f"The edited document is no longer valid XML: {exc}") from exc
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    backup = verified_backup(source, stamp)
+    tmp = stage_file(source, bom + updated.encode(codec))
+    try:
+        install_file(tmp, source, state)
+    finally:
+        tmp.unlink(missing_ok=True)
+    return backup
 
 
 def layout_notice(source: Path, filename: str, tables=None) -> str:
@@ -468,7 +717,7 @@ def install_file(tmp, path, expected):
 
 def save_outputs(picture: PictureCandidate, source: Path,
                  rect: tuple[int, int, int, int], style: str,
-                 nix_filename: str, display_id: int, dots: tuple[int, int],
+                 nix_filename: str, source_uri: str, dots: tuple[int, int],
                  png_filename: str, backup_existing: bool = False, *,
                  expected_states=None) -> tuple[Path, Path, list[Path]]:
     validate_filename(nix_filename, ".nix")
@@ -477,7 +726,7 @@ def save_outputs(picture: PictureCandidate, source: Path,
     if source.resolve() in (p.resolve() for p in paths):
         raise ValueError("Cannot overwrite the original B2S file")
     layout = render_layout(png_filename, picture.width, picture.height,
-                           rect, style, display_id, dots)
+                           rect, style, source_uri, dots)
     states = tuple(output_state(p) for p in paths)
     if expected_states is not None and states != expected_states:
         raise FileExistsError("Outputs changed since preview. Scan again.")
@@ -557,8 +806,21 @@ def inspect_batch(source, tables=None):
         validate_filename(nix, ".nix")
         states = tuple(output_state(source.parent / n) for n in item.names)
         item = replace(item, states=states)
-        if source.is_symlink() or source.suffix.lower() != ".directb2s":
-            raise ValueError("Not a regular .directb2s file.")
+        if source.is_symlink() or not is_b2s_file(source):
+            raise ValueError("Not a regular .directb2s or .B2SPro file.")
+        # Files that already carry authored overlays are left alone: batch
+        # never rewrites somebody else's <Displays> configuration. Encodings
+        # this tool cannot decode still preview normally; only in-file saving
+        # refuses them later.
+        try:
+            text, _, _ = read_b2s_text(source)
+        except ValueError:
+            text = None
+        if text is not None:
+            authored, _ = read_existing_displays(text)
+            if authored:
+                return replace(item, status="Skipped",
+                               reason="File already defines DMD overlays (<Displays>)."), None
         tags = []
         digest = hashlib.sha256()
         pics = picture_candidates(source, dmd_only=True, digest=digest, tags=tags)
@@ -623,12 +885,13 @@ def discover_sources(folders, recursive, cancel, table_index):
                             if entry.is_dir(follow_symlinks=False):
                                 if recursive:
                                     children.append(Path(entry.path))
-                            elif entry.name.lower().endswith(".directb2s") and entry.is_file(follow_symlinks=False):
+                            elif (entry.name.lower().endswith(B2S_SUFFIXES)
+                                  and entry.is_file(follow_symlinks=False)):
                                 children.append(Path(entry.path))
                         except OSError as exc:
                             yield Path(entry.path), str(exc)
                 pending.extend(sorted(children, key=lambda p: str(p).casefold(), reverse=True))
-            elif path.suffix.lower() == ".directb2s":
+            elif is_b2s_file(path):
                 yield path, ""
         except (OSError, RuntimeError) as exc:
             yield path, str(exc)
@@ -660,11 +923,14 @@ def scan_batch(folders, recursive, cancel, progress):
     return rows
 
 
-def generate_batch(rows, allow_replace, style, display_id, dots, cancel, progress):
+def generate_batch(rows, allow_replace, style, source_uri, dots, cancel, progress,
+                   in_file=False):
     # Snapshot options once. Uncertain or incomplete previews never reach save_outputs.
     results = []
     for index, original in enumerate(rows):
-        row = original.preview(allow_replace)
+        # In-file mode writes overlays into the source itself; the existing
+        # PNG/.nix outputs and the replace option are irrelevant there.
+        row = original if in_file else original.preview(allow_replace)
         if row.status != "Ready":
             results.append(row)
             continue
@@ -678,8 +944,16 @@ def generate_batch(rows, allow_replace, style, display_id, dots, cancel, progres
                 results.append(replace(row, status="Needs Review",
                                        reason="Source, outputs or layout changed. Scan again."))
                 continue
+            if in_file:
+                target = overlay_target(pic.element_name)
+                backup = save_into_b2s(row.source, pic, row.best.rect, target,
+                                       overlay_view_dims([pic], target), style,
+                                       source_uri, dots)
+                results.append(replace(row, status="Saved",
+                                       reason=f"Overlay written · Backup {backup.name}"))
+                continue
             png, nix = row.names
-            out = save_outputs(pic, row.source, row.best.rect, style, nix, display_id, dots, png,
+            out = save_outputs(pic, row.source, row.best.rect, style, nix, source_uri, dots, png,
                                backup_existing=allow_replace, expected_states=row.states)
             results.append(replace(row, status="Generated", reason=output_report(*out).replace("\n", " · "),
                                    states=tuple(output_state(p) for p in out[:2])))
@@ -691,7 +965,9 @@ def generate_batch(rows, allow_replace, style, display_id, dots, cancel, progres
 
 
 def batch_summary(rows, generated=False):
-    order = ("Generated" if generated else "Ready", "Skipped", "Failed", "Needs Review")
+    order = ["Generated" if generated else "Ready", "Skipped", "Failed", "Needs Review"]
+    if any(r.status == "Saved" for r in rows):
+        order.insert(1, "Saved")
     return "     ".join(f"{name} {sum(r.status == name for r in rows)}" for name in order)
 
 
@@ -713,6 +989,7 @@ def create_app(initial_file: Path | None = None):
             self.folders = []
             self.recursive = tk.BooleanVar(value=False)
             self.replace = tk.BooleanVar(value=False)
+            self.mode = tk.StringVar(value="files")
             self.summary = tk.StringVar(value="Add one or more folders, then scan. Scanning is read-only.")
             self.detail = tk.StringVar()
             self.cancel = threading.Event()
@@ -752,12 +1029,20 @@ def create_app(initial_file: Path | None = None):
 
             settings = ttk.Frame(win, padding=(10, 7))
             settings.pack(fill="x")
-            ttk.Label(settings, text="Style").pack(side="left")
+            ttk.Label(settings, text="Output").pack(side="left")
+            for value, text in (("files", "PNG + .nix"), ("b2s", "Save into B2S file")):
+                ttk.Radiobutton(settings, text=text, value=value, variable=self.mode,
+                                command=self.refresh).pack(side="left", padx=(6, 0))
+            ttk.Label(settings, text="Style").pack(side="left", padx=(14, 0))
             self.style = ttk.Combobox(settings, values=STYLES, state="readonly",
                                       textvariable=app.style, width=16)
             self.style.pack(side="left", padx=6)
-            self.entries = []
-            for label, var in (("Display ID", app.dmd_id), ("Dots", app.dots_x), ("×", app.dots_y)):
+            ttk.Label(settings, text="Source").pack(side="left", padx=(14, 2))
+            source = ttk.Combobox(settings, values=SOURCE_OPTIONS,
+                                  textvariable=app.dmd_source, width=26)
+            source.pack(side="left")
+            self.entries = [source]
+            for label, var in (("Dots", app.dots_x), ("×", app.dots_y)):
                 ttk.Label(settings, text=label).pack(side="left", padx=(6, 2))
                 entry = ttk.Entry(settings, textvariable=var, width=5)
                 entry.pack(side="left")
@@ -795,6 +1080,14 @@ def create_app(initial_file: Path | None = None):
             self.tree.bind("<Return>", lambda event: self.edit())
             self.controls()
 
+        def in_file_mode(self):
+            return self.mode.get() == "b2s"
+
+        def previewed(self, row):
+            # In in-file mode the existing PNG/.nix outputs are irrelevant;
+            # the source file itself is always backed up before it changes.
+            return row.preview(True if self.in_file_mode() else self.replace.get())
+
         def controls(self):
             def enable(control, condition=True):
                 control.state(["!disabled"] if condition and not self.busy else ["disabled"])
@@ -802,10 +1095,11 @@ def create_app(initial_file: Path | None = None):
                 enable(control)
             for control in (self.remove_button, self.scan_button):
                 enable(control, bool(self.folders))
-            enable(self.replace_check, bool(self.rows) and not self.finished)
+            enable(self.replace_check, bool(self.rows) and not self.finished
+                   and not self.in_file_mode())
             enable(self.edit_button, bool(self.tree.selection()))
             enable(self.generate_button, not self.finished and any(
-                r.preview(self.replace.get()).status == "Ready" for r in self.rows))
+                self.previewed(r).status == "Ready" for r in self.rows))
             self.cancel_button.state(["!disabled"] if self.busy else ["disabled"])
 
         def invalidate(self):
@@ -836,7 +1130,7 @@ def create_app(initial_file: Path | None = None):
             selected = self.tree.selection()
             self.tree.delete(*self.tree.get_children())
             self.detail.set("")
-            visible = [r.preview(self.replace.get()) for r in self.rows]
+            visible = [self.previewed(r) for r in self.rows]
             for i, row in enumerate(visible):
                 self.tree.insert("", "end", iid=str(i), values=(row.status, row.source.name,
                                  row.artwork, row.detection, row.existing, row.reason, *row.names))
@@ -855,7 +1149,7 @@ def create_app(initial_file: Path | None = None):
         def select(self, event=None):
             sel = self.tree.selection()
             if sel:
-                row = self.rows[int(sel[0])].preview(self.replace.get())
+                row = self.previewed(self.rows[int(sel[0])])
                 self.detail.set(f"{row.source}\n{'   ·   '.join(row.names)}\n{row.reason}")
             else:
                 self.detail.set("")
@@ -885,32 +1179,39 @@ def create_app(initial_file: Path | None = None):
         def generate(self):
             if self.busy or self.finished:
                 return
+            in_file = self.in_file_mode()
             allow = self.replace.get()
-            ready = [r for r in self.rows if r.preview(allow).status == "Ready"]
+            ready = [r for r in self.rows if self.previewed(r).status == "Ready"]
             if not ready:
                 return
             try:
                 style = self.app.style.get()
-                display_id = int(self.app.dmd_id.get())
+                source_uri = validate_source(self.app.dmd_source.get())
                 dots = (int(self.app.dots_x.get()), int(self.app.dots_y.get()))
-                if style not in STYLES or display_id < 0 or min(dots) < 1:
+                if style not in STYLES or min(dots) < 1:
                     raise ValueError
             except ValueError:
-                messagebox.showwarning("Check settings", "Choose a supported style, a nonnegative display ID "
-                                       "and positive dot dimensions.", parent=self.window)
+                messagebox.showwarning("Check settings", "Choose a supported style, a valid ctrl:// display "
+                                       "source (or (omit)) and positive dot dimensions.", parent=self.window)
                 return
-            count = sum(state is not None for row in ready for state in row.states)
-            prompt = (f"Generate {len(ready)} ready table(s) beside the source files?\n\n"
-                      f"{style} · PinMAME display {display_id} · {dots[0]} × {dots[1]} dots\n\n")
-            if count:
-                prompt += (f"Replace {count} existing file(s) listed in the preview? "
-                           "Each will be backed up and verified before replacement.")
+            options = f"{style} · source {source_uri} · {dots[0]} × {dots[1]} dots\n\n"
+            if in_file:
+                prompt = (f"Write the overlay into {len(ready)} ready B2S file(s) itself?\n\n" + options
+                          + "Each file is backed up and verified before it changes. Files that already "
+                            "define <Displays> were skipped by the scan.")
             else:
-                prompt += "No existing files will be replaced."
+                count = sum(state is not None for row in ready for state in row.states)
+                prompt = (f"Generate {len(ready)} ready table(s) beside the source files?\n\n" + options)
+                if count:
+                    prompt += (f"Replace {count} existing file(s) listed in the preview? "
+                               "Each will be backed up and verified before replacement.")
+                else:
+                    prompt += "No existing files will be replaced."
             if messagebox.askyesno("Confirm batch generation", prompt, parent=self.window, default="no"):
-                self.run(generate_batch, tuple(self.rows), allow, style, display_id, dots)
+                self.run(partial(generate_batch, in_file=in_file),
+                         tuple(self.rows), allow, style, source_uri, dots, generating=True)
 
-        def run(self, operation, *args):
+        def run(self, operation, *args, generating=False):
             self.busy = True
             self.cancel.clear()
             self.controls()
@@ -924,7 +1225,7 @@ def create_app(initial_file: Path | None = None):
                 except Exception as exc:
                     messages.put(("error", str(exc)))
             threading.Thread(target=worker, daemon=False).start()
-            self.window.after(40, self.poll, operation is generate_batch)
+            self.window.after(40, self.poll, generating)
 
         def poll(self, generating):
             while True:
@@ -951,6 +1252,10 @@ def create_app(initial_file: Path | None = None):
                     self.summary.set("Batch stopped. " + value)
                 elif cancelled:
                     self.summary.set("Cancelled.   " + self.summary.get())
+                if generating and not cancelled:
+                    # Audible cue so the result can be heard from another room:
+                    # rising chime when everything worked, low buzz on failure.
+                    notify(kind == "done" and not any(r.status == "Failed" for r in self.rows))
                 if generating and kind == "done":
                     messagebox.showinfo("Batch results", self.summary.get(), parent=self.window)
                 return
@@ -988,7 +1293,7 @@ def create_app(initial_file: Path | None = None):
             self.source_choice = tk.StringVar()
             self.nix_name = tk.StringVar()
             self.png_name = tk.StringVar()
-            self.dmd_id = tk.StringVar(value="0")
+            self.dmd_source = tk.StringVar(value=OMIT_SOURCE)
             self.dots_x = tk.StringVar(value="128")
             self.dots_y = tk.StringVar(value="32")
             self.x = tk.StringVar(value="")
@@ -996,11 +1301,13 @@ def create_app(initial_file: Path | None = None):
             self.w = tk.StringVar(value="")
             self.h = tk.StringVar(value="")
             self.lock_ratio = tk.BooleanVar(value=True)
-            self.status = tk.StringVar(value="Open a .directb2s file to begin. Source B2S is never changed.")
+            self.output_mode = tk.StringVar(value="files")
+            self.status = tk.StringVar(value="Open a .directb2s or .B2SPro file to begin. "
+                                             "PNG mode never changes the source.")
 
             toolbar = ttk.Frame(self.root, padding=8)
             toolbar.pack(side="top", fill="x")
-            ttk.Button(toolbar, text="Open .directb2s...", command=self.open_dialog).pack(side="left")
+            ttk.Button(toolbar, text="Open B2S file...", command=self.open_dialog).pack(side="left")
             self.batch = None
             self.batch_button = ttk.Button(toolbar, text="Batch Processing", command=self.open_batch)
             self.batch_button.pack(side="right", padx=(6, 0))
@@ -1015,6 +1322,11 @@ def create_app(initial_file: Path | None = None):
             footer.pack(side="bottom", fill="x")
             self.generate_button = ttk.Button(footer, text="Generate PNG + .nix", command=self.generate)
             self.generate_button.pack(side="right", padx=(12, 0), ipadx=12, ipady=5)
+            mode_box = ttk.Frame(footer)
+            mode_box.pack(side="right", padx=(0, 4))
+            for value, text in (("files", "PNG + .nix"), ("b2s", "Save into B2S file")):
+                ttk.Radiobutton(mode_box, text=text, value=value, variable=self.output_mode,
+                                command=self.update_mode).pack(side="left", padx=4)
             status_label = ttk.Label(footer, textvariable=self.status, anchor="w",
                                      justify="left", wraplength=520)
             status_label.pack(side="left", fill="x", expand=True)
@@ -1091,10 +1403,12 @@ def create_app(initial_file: Path | None = None):
             ttk.Label(side, text="Nixie DMD style").pack(anchor="w", pady=(12,2))
             ttk.Combobox(side, textvariable=self.style, state="readonly", values=STYLES).pack(fill="x")
 
-            ttk.Label(side, text="PinMAME display ID / dot matrix", padding=(0, 10, 0, 0)).pack(anchor="w")
+            ttk.Label(side, text="Display source (controller URI)", padding=(0, 10, 0, 0)).pack(anchor="w")
+            ttk.Combobox(side, textvariable=self.dmd_source, values=SOURCE_OPTIONS).pack(fill="x")
+            ttk.Label(side, text="Dot matrix", padding=(0, 8, 0, 0)).pack(anchor="w")
             vals = ttk.Frame(side)
             vals.pack(fill="x", pady=2)
-            for label, var in (("ID",self.dmd_id),("Width",self.dots_x),("Height",self.dots_y)):
+            for label, var in (("Width",self.dots_x),("Height",self.dots_y)):
                 cell = ttk.Frame(vals)
                 cell.pack(side="left", fill="x", expand=True, padx=2)
                 ttk.Label(cell,text=label).pack(anchor="w")
@@ -1132,7 +1446,8 @@ def create_app(initial_file: Path | None = None):
 
         def open_dialog(self):
             filename = filedialog.askopenfilename(title="Choose B2S backglass",
-                       filetypes=[("B2S backglass", "*.directb2s"), ("All files", "*.*")])
+                       filetypes=[("B2S backglass", "*.directb2s *.B2SPro"),
+                                  ("All files", "*.*")])
             if filename:
                 self.load_file(Path(filename))
 
@@ -1156,10 +1471,58 @@ def create_app(initial_file: Path | None = None):
             self.source_menu.current(0)
             self.nix_name.set(suggest_nix_name(source))
             self.png_name.set(suggest_png_name(source))
-            self.select_image()
+            # A file that already configures overlays starts from those values
+            # instead of a fresh auto-detection. Auto-detect stays one click away.
+            saved = None
+            try:
+                text, _, _ = read_b2s_text(source)
+                _, saved = read_existing_displays(text)
+            except (ValueError, OSError):
+                saved = None
+            if saved:
+                self.apply_saved_overlay(saved)
+            else:
+                self.select_image()
             return True
 
-        def select_image(self, _event=None):
+        def apply_saved_overlay(self, attrs: dict):
+            """Prefill the editor from the first <DMD> this file already defines."""
+            target = attrs.get("target", "")
+            if target not in ("ScoreView", "Backglass"):
+                target = ""
+            index = overlay_image_index(self.pictures, target) if target else None
+            if index is not None:
+                self.source_menu.current(index)
+            self.select_image(autodetect=False)
+            try:
+                rect = tuple(int(attrs[key]) for key in ("x", "y", "w", "h"))
+                view = overlay_view_dims(self.pictures, target) if target else None
+                if view and (self.current.width, self.current.height) != view:
+                    rect = scale_rect(rect, *view, self.current.width, self.current.height)
+                self.set_rect(rect, "Loaded the overlay this file already defines. "
+                                    "Auto-detect and drawing still work.")
+            except (KeyError, ValueError):
+                # The saved rectangle is unusable: propose a fresh detection and
+                # tell the user why their saved values did not appear.
+                self.auto_detect()
+                if self.detections:
+                    self.status.set(self.status.get() + " The saved rectangle was unusable.")
+                else:
+                    self.status.set("This file defines an overlay, but its rectangle could not "
+                                    "be read. Draw the opening or enter X/Y/W/H manually.")
+                return
+            style = attrs.get("style", "")
+            if style in STYLES:
+                self.style.set(style)
+            dots = attrs.get("dots", "")
+            if re.fullmatch(r"\s*\d+\s*,\s*\d+\s*", dots):
+                wide, high = (int(part) for part in dots.split(","))
+                if wide >= 1 and high >= 1:
+                    self.dots_x.set(str(wide))
+                    self.dots_y.set(str(high))
+            self.dmd_source.set(attrs.get("source") or OMIT_SOURCE)
+
+        def select_image(self, _event=None, autodetect=True):
             idx = self.source_menu.current()
             if idx < 0:
                 return
@@ -1174,7 +1537,9 @@ def create_app(initial_file: Path | None = None):
             self.redraw()
             # Automatically propose a location on every image selection, but
             # never generate or save until the user explicitly chooses to.
-            self.auto_detect()
+            # A saved overlay in the file suppresses this once at load time.
+            if autodetect:
+                self.auto_detect()
 
         def set_rect(self, rect: tuple[int, int, int, int], message: str) -> None:
             assert self.current is not None
@@ -1333,33 +1698,53 @@ def create_app(initial_file: Path | None = None):
                 return
             self.set_rect(rect, "Typed rectangle applied. Arrows move 1 px; Shift + arrows move 10 px.")
 
+        def update_mode(self):
+            self.generate_button.configure(
+                text="Save into B2S file" if self.output_mode.get() == "b2s"
+                else "Generate PNG + .nix")
+
         def generate(self):
             if self.source is None or self.current is None:
-                messagebox.showwarning("Nothing loaded", "Open a .directb2s first.")
+                messagebox.showwarning("Nothing loaded", "Open a .directb2s or .B2SPro file first.")
                 return
+            in_file = self.output_mode.get() == "b2s"
+            backup = None
             try:
                 rect = parse_rectangle_fields((self.x.get(), self.y.get(), self.w.get(), self.h.get()),
                                                self.current.width, self.current.height)
                 dots = (int(self.dots_x.get()),int(self.dots_y.get()))
-                display_id = int(self.dmd_id.get())
-                nix_name = self.nix_name.get().strip()
-                png_name = self.png_name.get().strip()
-                validate_filename(png_name, ".png")
-                validate_filename(nix_name, ".nix")
-                notice = layout_notice(self.source, nix_name)
-                if notice and not messagebox.askyesno(
-                        "Check VPX compatibility", notice + "\n\nGenerate anyway?"):
-                    return
-                paths = (self.source.parent / png_name, self.source.parent / nix_name)
-                states = tuple(output_state(p) for p in paths)
-                overwrite = any(states)
-                if overwrite:
-                    answer = messagebox.askyesno("Files already exist", "One or both output files already exist.\n\n"
-                                "Back up the existing files and replace them?\n\nThe .directb2s will not be touched.")
-                    if not answer:
+                source_uri = validate_source(self.dmd_source.get())
+                if in_file:
+                    if not messagebox.askyesno(
+                            "Save into B2S file",
+                            f"Write the DMD overlay into {self.source.name} itself?\n\n"
+                            "Only the <Displays> section changes; every other byte of the file "
+                            "is preserved. A verified backup is made before the file is replaced.",
+                            parent=self.root):
                         return
-                png,nix,backups = save_outputs(self.current,self.source,rect,self.style.get(),
-                             nix_name,display_id,dots,png_name, backup_existing=overwrite, expected_states=states)
+                    target = overlay_target(self.current.element_name)
+                    backup = save_into_b2s(self.source, self.current, rect, target,
+                                           overlay_view_dims(self.pictures, target),
+                                           self.style.get(), source_uri, dots)
+                else:
+                    nix_name = self.nix_name.get().strip()
+                    png_name = self.png_name.get().strip()
+                    validate_filename(png_name, ".png")
+                    validate_filename(nix_name, ".nix")
+                    notice = layout_notice(self.source, nix_name)
+                    if notice and not messagebox.askyesno(
+                            "Check VPX compatibility", notice + "\n\nGenerate anyway?"):
+                        return
+                    paths = (self.source.parent / png_name, self.source.parent / nix_name)
+                    states = tuple(output_state(p) for p in paths)
+                    overwrite = any(states)
+                    if overwrite:
+                        answer = messagebox.askyesno("Files already exist", "One or both output files already exist.\n\n"
+                                    "Back up the existing files and replace them?\n\nThe .directb2s will not be touched.")
+                        if not answer:
+                            return
+                    png,nix,backups = save_outputs(self.current,self.source,rect,self.style.get(),
+                                 nix_name,source_uri,dots,png_name, backup_existing=overwrite, expected_states=states)
             except ValueError as exc:
                 messagebox.showwarning("Check DMD selection", str(exc))
                 return
@@ -1368,9 +1753,16 @@ def create_app(initial_file: Path | None = None):
                 return
             self.rect=rect
             self.draw_box(rect)
-            messagebox.showinfo("Nixie layout created", output_report(png, nix, backups)
-                                + "\n\nThe original B2S was not modified.")
-            self.status.set(f"Generated {png.name} and {nix.name}. Original B2S unchanged.")
+            notify(True)
+            if in_file:
+                messagebox.showinfo("Overlay saved",
+                                    f"The DMD overlay was written into {self.source.name}.\n\n"
+                                    f"Backup: {backup}")
+                self.status.set(f"Saved the overlay into {self.source.name}. Backup created.")
+            else:
+                messagebox.showinfo("Nixie layout created", output_report(png, nix, backups)
+                                    + "\n\nThe original B2S was not modified.")
+                self.status.set(f"Generated {png.name} and {nix.name}. Original B2S unchanged.")
 
     return App()
 
@@ -1381,19 +1773,24 @@ def launch_gui(initial_file: Path | None) -> None:
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Extract embedded B2S FullDMD art and build a Nixie ScoreView layout")
-    parser.add_argument("directb2s", nargs="?", type=Path, help="Optional source B2S file; otherwise opens file picker")
+    parser.add_argument("directb2s", nargs="?", type=Path, metavar="B2S-FILE",
+                        help="Optional .directb2s or .B2SPro source file; otherwise opens file picker")
     parser.add_argument("--rect", nargs=4, metavar=("X","Y","W","H"), type=int,
                         help="Headless mode: generate with exact rectangle without opening GUI")
     parser.add_argument("--style", choices=STYLES, default="Neon Plasma")
     parser.add_argument("--image", help="Headless mode: choose embedded XML image element (default DMDImage if present)")
-    parser.add_argument("--display-id", type=int, default=0)
+    parser.add_argument("--source", default=OMIT_SOURCE,
+                        help="Display source: a ctrl:// URI (e.g. ctrl://PinMAME/display?id=0) or (omit) "
+                             "for the plugin's automatic default display")
     parser.add_argument("--dots", nargs=2, type=int, metavar=("W","H"), default=(128,32))
     parser.add_argument("--backup-existing", action="store_true", help="Back up existing output files and replace them")
     args = parser.parse_args(argv)
     if args.rect:
         if not args.directb2s:
-            parser.error("A .directb2s filename is required with --rect")
+            parser.error("A .directb2s or .B2SPro filename is required with --rect")
         source = args.directb2s.resolve()
+        if not is_b2s_file(source):
+            parser.error("The source must be a .directb2s or .B2SPro file.")
         pictures = picture_candidates(source)
         selected = next((p for p in pictures if p.element_name.lower()==(args.image or "dmdimage").lower()), None)
         if selected is None:
@@ -1405,8 +1802,12 @@ def main(argv=None):
         notice = layout_notice(source, nix_name)
         if notice:
             print(notice, file=sys.stderr)
+        try:
+            source_uri = validate_source(args.source)
+        except ValueError as exc:
+            parser.error(str(exc))
         png,nix,backups = save_outputs(selected,source,tuple(args.rect),args.style,nix_name,
-                            args.display_id,tuple(args.dots),png_name,args.backup_existing)
+                            source_uri,tuple(args.dots),png_name,args.backup_existing)
         print("Source untouched:", source)
         print("Extracted image:",selected.description)
         print(output_report(png, nix, backups))

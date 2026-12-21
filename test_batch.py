@@ -1,5 +1,6 @@
 """Offline batch tests. All writes are confined to a new temporary tree."""
 import base64
+import codecs
 import gc
 import hashlib
 import io
@@ -31,9 +32,9 @@ def png(width=800, height=450, openings=1):
     return base64.b64encode(output.getvalue()).decode()
 
 
-def fixture(folder, name, tags=("DMDImage",), value=None):
+def fixture(folder, name, tags=("DMDImage",), value=None, suffix=".directb2s"):
     folder.mkdir(parents=True, exist_ok=True)
-    source = folder / (name + ".directb2s")
+    source = folder / (name + suffix)
     root = ET.Element("DirectB2SData")
     images = ET.SubElement(root, "Images")
     for tag in tags:
@@ -58,8 +59,17 @@ class BatchTests(unittest.TestCase):
     def scan(self, folders=None, recursive=True):
         return b.scan_batch(folders or [self.base], recursive, self.stop, self.log.append)
 
-    def generate(self, rows, replace=False, style="Neon Plasma", progress=None):
-        return b.generate_batch(rows, replace, style, 0, (128, 32), self.stop, progress or self.log.append)
+    def generate(self, rows, replace=False, style="Neon Plasma", progress=None, in_file=False):
+        return b.generate_batch(rows, replace, style, b.OMIT_SOURCE, (128, 32), self.stop,
+                                progress or self.log.append, in_file)
+
+    def wait(self, batch, timeout=10):
+        deadline = time.monotonic() + timeout
+        while batch.busy and time.monotonic() < deadline:
+            batch.window.update()
+            time.sleep(.01)
+        batch.window.update()
+        self.assertFalse(batch.busy)
 
     def test_recursive_overlapping_roots_and_hardlinks(self):
         child = self.base / "Nested"
@@ -204,6 +214,138 @@ class BatchTests(unittest.TestCase):
         partial = b.scan_batch([self.base], True, self.stop, lambda msg: self.stop.set())
         self.assertEqual(len(partial), 1)
 
+    def test_in_file_batch(self):
+        before = fingerprint(self.source)
+        rows = self.scan()
+        self.assertEqual([r.status for r in rows], ["Ready"])
+        results = self.generate(rows, in_file=True)
+        self.assertEqual(results[0].status, "Saved")
+        self.assertIn("Backup", results[0].reason)
+        backups = list(self.base.glob("*.bak-*"))
+        self.assertEqual(len(backups), 1)
+        self.assertEqual(fingerprint(backups[0]), before)
+        text = self.source.read_text()
+        self.assertIn('<DMD Target="ScoreView"', text)
+        self.assertIn('Style="Neon Plasma"', text)
+        self.assertIn('Dots="128,32"', text)
+        self.assertNotIn("Source=", text)
+        # In-file mode never writes sidecar outputs.
+        self.assertEqual(list(self.base.glob("*.png")), [])
+        self.assertEqual(list(self.base.glob("*.nix")), [])
+        self.assertIn("Saved 1", b.batch_summary(results, True))
+
+    def test_save_into_b2s_details(self):
+        pic = b.picture_candidates(self.source)[0]
+        rect, view = (10, 10, 320, 80), (800, 450)
+        original = fingerprint(self.source)
+        backup = b.save_into_b2s(self.source, pic, rect, "ScoreView", view, "Red LED", b.OMIT_SOURCE, (64, 16))
+        self.assertEqual(fingerprint(backup), original)
+        first = self.source.read_bytes()
+        text = first.decode()
+        self.assertIn('<DMD Target="ScoreView" X="10" Y="10" W="320" H="80" '
+                      'Style="Red LED" Dots="64,16"/>', text)
+        self.assertEqual(text.count("<Displays"), 1)
+        # A second save replaces the first <DMD> child and keeps one <Displays>.
+        backup2 = b.save_into_b2s(self.source, pic, (20, 20, 100, 40), "ScoreView", view,
+                                  "Green LED", "ctrl://PinMAME/display?id=5", (128, 32))
+        self.assertEqual(fingerprint(backup2), hashlib.sha256(first).hexdigest())
+        text = self.source.read_text()
+        self.assertEqual(text.count("<DMD "), 1)
+        self.assertEqual(text.count("<Displays"), 1)
+        self.assertIn('Source="ctrl://PinMAME/display?id=5"', text)
+        self.assertIn('Style="Green LED"', text)
+        self.assertIn('X="20" Y="20" W="100" H="40"', text)
+        # A document declaring a non-UTF-8 encoding still previews (the XML
+        # parser honours the declaration) but is refused for in-file editing.
+        latin = self.base / "Latin.directb2s"
+        latin.write_bytes(('<?xml version="1.0" encoding="ISO-8859-1"?>\n'
+                           '<DirectB2SData><!-- caf\xe9 --><Images>'
+                           f'<DMDImage Value="{png()}"/></Images></DirectB2SData>').encode("latin-1"))
+        row = b.inspect_batch(latin)[0]
+        self.assertEqual(row.status, "Ready", row.reason)
+        with self.assertRaisesRegex(ValueError, "Only UTF-8"):
+            b.save_into_b2s(latin, b.picture_candidates(latin)[0], rect, "ScoreView", view,
+                            "Red LED", b.OMIT_SOURCE, (64, 16))
+
+    def test_save_into_b2s_encodings(self):
+        pic = b.picture_candidates(self.source)[0]
+        rect, view = (10, 10, 320, 80), (800, 450)
+        # CRLF documents keep their line endings in the appended section.
+        crlf = self.base / "Crlf.B2SPro"
+        crlf.write_bytes(self.source.read_bytes().replace(b"</Images>", b"</Images>\r\n"))
+        b.save_into_b2s(crlf, pic, rect, "ScoreView", view, "Red LED", b.OMIT_SOURCE, (64, 16))
+        self.assertIn(b"\r\n<Displays>", crlf.read_bytes())
+        # UTF-8 BOM documents keep their BOM.
+        bom = self.base / "Bom.directb2s"
+        original = codecs.BOM_UTF8 + self.source.read_bytes()
+        bom.write_bytes(original)
+        backup = b.save_into_b2s(bom, pic, rect, "ScoreView", view, "Red LED", b.OMIT_SOURCE, (64, 16))
+        self.assertEqual(backup.read_bytes(), original)
+        saved = bom.read_bytes()
+        self.assertTrue(saved.startswith(codecs.BOM_UTF8))
+        self.assertIn("<Displays>", saved.decode("utf-8-sig"))
+        # Symlinks are never edited in place.
+        link = self.base / "Linked.B2SPro"
+        try:
+            link.symlink_to(self.source)
+        except OSError:
+            self.skipTest("Symlinks unavailable")
+        with self.assertRaisesRegex(ValueError, "linked"):
+            b.save_into_b2s(link, pic, rect, "ScoreView", view, "Red LED", b.OMIT_SOURCE, (64, 16))
+
+    def test_authored_displays_are_skipped(self):
+        # Empty <Displays/> sections are not authored overlays.
+        self.assertEqual(b.read_existing_displays("<DirectB2SData><Displays/></DirectB2SData>"),
+                         (False, None))
+        self.assertEqual(b.read_existing_displays("<DirectB2SData><Images/></DirectB2SData>"),
+                         (False, None))
+        authored, attrs = b.read_existing_displays(
+            '<DirectB2SData><Displays Foo="1"><DMD Target=\'ScoreView\' X="5" Style="Red LED"/>'
+            '<Other/></Displays></DirectB2SData>')
+        self.assertTrue(authored)
+        self.assertEqual((attrs["target"], attrs["x"], attrs["style"]), ("ScoreView", "5", "Red LED"))
+        # Batch leaves files with authored <Displays> alone, in both modes.
+        text = self.source.read_text()
+        displays = ('<Displays><DMD Target="ScoreView" X="1" Y="2" W="300" H="80" '
+                    'Style="Red LED" Dots="64,16"/></Displays>')
+        authored_file = self.base / "Authored.directb2s"
+        authored_file.write_text(text.replace("</DirectB2SData>", displays + "</DirectB2SData>"))
+        rows = {r.source.name: r for r in self.scan()}
+        row = rows["Authored.directb2s"]
+        self.assertEqual(row.status, "Skipped")
+        self.assertIn("<Displays>", row.reason)
+        self.assertEqual(rows["Single.directb2s"].status, "Ready")
+        results = self.generate([row], in_file=True)
+        self.assertEqual(results[0].status, "Skipped")
+        self.assertEqual(len(list(self.base.glob("*.bak-*"))), 0)
+        # rewrite_displays keeps children of other display kinds.
+        updated = b.rewrite_displays(
+            '<DirectB2SData><Displays><Other/><DMD Target="Backglass" X="0" Y="0" W="9" H="9"/>'
+            '</Displays></DirectB2SData>', "<DMD Target=\"ScoreView\"/>")
+        self.assertIn("<Other/>", updated)
+        self.assertEqual(updated.count("<DMD "), 1)
+        self.assertIn('Target="ScoreView"', updated)
+
+    def test_b2spro_files_are_found(self):
+        fixture(self.base, "Pro", suffix=".B2SPro")
+        fixture(self.base, "Upper", suffix=".B2SPRO")
+        rows = self.scan()
+        self.assertEqual(len(rows), 3)
+        self.assertTrue(all(r.status == "Ready" for r in rows), [r.reason for r in rows])
+        results = self.generate(rows, in_file=True)
+        self.assertEqual([r.status for r in results], ["Saved"] * 3)
+        self.assertEqual(len(list(self.base.glob("*.bak-*"))), 3)
+        self.assertEqual(list(self.base.glob("*.png")), [])
+
+    def test_batch_summary_order(self):
+        rows = [b.BatchItem(Path("a"), status="Saved"), b.BatchItem(Path("b"), status="Skipped"),
+                b.BatchItem(Path("c"), status="Failed"), b.BatchItem(Path("d"), status="Needs Review"),
+                b.BatchItem(Path("e"), status="Generated")]
+        self.assertEqual(b.batch_summary(rows, True),
+                         "Generated 1     Saved 1     Skipped 1     Failed 1     Needs Review 1")
+        self.assertEqual(b.batch_summary(rows, False),
+                         "Ready 0     Saved 1     Skipped 1     Failed 1     Needs Review 1")
+
     def test_gui_batch(self):
         gc.collect()
         root = tk.Tk()
@@ -253,15 +395,17 @@ class BatchTests(unittest.TestCase):
         app.batch_button.invoke()
         root.update()
         batch.style.current(2)
-        app.dmd_id.set("2")
+        app.dmd_source.set("ctrl://PinMAME/display?id=2")
         with patch.object(messagebox,"askyesno", side_effect=[False, True]) as prompt, \
-             patch.object(messagebox,"showinfo") as info:
+             patch.object(messagebox,"showinfo") as info, \
+             patch.object(b, "notify") as speaker:
             batch.generate_button.invoke()
             self.assertFalse(self.source.with_suffix(".nix").exists())
             batch.generate_button.invoke()
             wait()
             self.assertEqual(prompt.call_count, 2)
             self.assertIn("Generated 1", info.call_args.args[1])
+            speaker.assert_called_once_with(True)
         layout = self.source.with_suffix(".nix").read_text()
         self.assertIn("display?id=2", layout)
         self.assertIn("\n            Style: Green LED\n", layout)
@@ -278,6 +422,54 @@ class BatchTests(unittest.TestCase):
         batch.cancel_button.invoke()
         wait()
         self.assertIn("Cancelled", batch.summary.get())
+        self.assertTrue(batch.generate_button.instate(["disabled"]))
+        batch.close()
+        self.assertEqual(errors, [])
+
+    def test_gui_batch_in_file(self):
+        gc.collect()
+        root = tk.Tk()
+        root.attributes("-alpha", 0.0)
+        root.tk.call("tk", "scaling", 144 / 72)
+        self.addCleanup(root.destroy)
+        errors = []
+        root.report_callback_exception = lambda *args: errors.append(args[1])
+        with patch.object(tk, "Tk", return_value=root):
+            app = b.create_app()
+        root.update()
+        app.batch_button.invoke()
+        batch = app.batch
+        batch.window.attributes("-alpha", 0.0)
+        batch.window.geometry("900x540")
+        root.update()
+        before = fingerprint(self.source)
+        with patch.object(filedialog, "askdirectory", return_value=self.base):
+            batch.add_button.invoke()
+        batch.scan_button.invoke()
+        self.wait(batch)
+        self.assertIn("Ready 1", batch.summary.get())
+        # In-file mode hides the replace option and rewrites the confirmation.
+        batch.mode.set("b2s")
+        batch.refresh()
+        self.assertTrue(batch.replace_check.instate(["disabled"]))
+        self.assertFalse(batch.generate_button.instate(["disabled"]))
+        with patch.object(messagebox, "askyesno", return_value=True) as prompt, \
+             patch.object(messagebox, "showinfo") as info, \
+             patch.object(b, "notify") as speaker:
+            batch.generate_button.invoke()
+            self.assertIn("Write the overlay into 1 ready B2S file(s)", prompt.call_args.args[1])
+            self.wait(batch)
+            self.assertEqual(prompt.call_count, 1)
+            self.assertIn("Saved 1", info.call_args.args[1])
+            speaker.assert_called_once_with(True)
+        self.assertNotEqual(fingerprint(self.source), before)
+        self.assertIn('<DMD Target="ScoreView"', self.source.read_text())
+        backups = list(self.base.glob("*.bak-*"))
+        self.assertEqual(len(backups), 1)
+        self.assertEqual(fingerprint(backups[0]), before)
+        self.assertEqual(list(self.base.glob("*.png")), [])
+        self.assertEqual(list(self.base.glob("*.nix")), [])
+        self.assertIn("Saved 1", batch.summary.get())
         self.assertTrue(batch.generate_button.instate(["disabled"]))
         batch.close()
         self.assertEqual(errors, [])

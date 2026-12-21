@@ -1,6 +1,6 @@
 # RedboneLabs B2S to Nixie Builder
 
-Place a live PinMAME score display inside your table’s FullDMD artwork. This Windows utility creates a PNG and a Nixie layout **without modifying the original `.directb2s` backglass**.
+Place a live score display inside your table’s FullDMD artwork. This Windows utility reads the `.directb2s` or `.B2SPro` backglass and creates a PNG and a Nixie layout **without modifying the original file**. An opt-in mode can also write the DMD overlay into the B2S file itself, after a verified backup.
 
 **[Download v1.1.0 for Windows](https://github.com/RedboneLabs/B2S-to-Nixie-Builder/releases/download/v1.1.0/B2S-to-Nixie-Builder-v1.1.0.zip)** · [Release notes](https://github.com/RedboneLabs/B2S-to-Nixie-Builder/releases/tag/v1.1.0) · [Illustrated guide](docs/USER_GUIDE.md) · [Troubleshooting](docs/TROUBLESHOOTING.md)
 
@@ -16,9 +16,9 @@ The native B2S overlay worked in our tests. Saving it changed the backglass file
 
 ## How it works
 
-- **B2S** supplies a virtual pinball backglass. Its `.directb2s` file can also hold artwork for the score screen.
+- **B2S** supplies a virtual pinball backglass. Its `.directb2s` or `.B2SPro` file can also hold artwork for the score screen. Both extensions carry the same XML structure.
 - **FullDMD** is a full-size score panel. It often surrounds a narrow dot matrix display (DMD) with artwork.
-- **Nixie** is a VPX plugin that draws a layout. Here it draws the exported picture and a live PinMAME display together in **ScoreView**, the VPX score output.
+- **Nixie** is a VPX plugin that draws a layout. Here it draws the exported picture and a live display together in **ScoreView**, the VPX score output.
 
 | What used to take manual work | What the builder does |
 | --- | --- |
@@ -27,6 +27,7 @@ The native B2S overlay worked in our tests. Saving it changed the backglass file
 | Measuring and positioning scores | Maps mouse drags and key presses to original image pixels |
 | Writing layouts and fixing image paths | Creates a matching `.nix` and a space-free PNG name |
 | Changing the display style | Activates one supported style and comments the alternatives |
+| Choosing the live display feed | Offers the standard controller URIs in a pulldown and accepts custom `ctrl://` entries |
 | Repeating the process across tables | Scans folders, separates uncertain cases and generates Ready items |
 | Protecting existing work | Reads the backglass without writing to it, checks outputs and verifies backups |
 
@@ -40,7 +41,7 @@ You can prepare files without VPX running. To display live scores, use a working
 
 ## Convert one table
 
-1. Close the table. Choose **Open .directb2s…** and select its backglass. Under **Embedded image**, check `DMDImage` first.
+1. Close the table. Choose **Open B2S file…** and select its `.directb2s` or `.B2SPro` backglass. Under **Embedded image**, check `DMDImage` first.
 2. Check the green rectangle. Try **Next candidate**, drag a replacement, or enter **X**, **Y**, **W** and **H** and click **Apply typed rectangle**. Clear **Lock drag selection to 4:1** for a different shape.
 3. Click the preview to use the keyboard. Changes use source pixels even in a small window.
 
@@ -52,8 +53,8 @@ You can prepare files without VPX running. To display live scores, use a working
 | Ctrl + Up / Down | Decrease / increase height |
 | Ctrl + Shift + arrows | Resize by 10 pixels |
 
-4. Start with **Neon Plasma**, PinMAME display **0** and **128 × 32** dots if they suit your table. Other styles are Red LED, Green LED, Yellow LED, Generic Plasma and Generic LED. Build 7328 rejects Legacy VPX, so it appears only in a comment.
-5. Click **Generate PNG + .nix**. Both outputs go beside the backglass. Reopen the table from your usual frontend and check the score during play.
+4. Start with **Neon Plasma**, display source **(omit)** and **128 × 32** dots if they suit your table. The **Display source** pulldown lists the standard controller URIs — default, VPMU, Serum, PinMAME, FlexDMD and segment displays — and accepts any custom `ctrl://` URI. Omitting the source lets VPX bind the table’s default display. Other styles are Red LED, Green LED, Yellow LED, Generic Plasma and Generic LED. Build 7328 rejects Legacy VPX, so it appears only in a comment.
+5. Choose the output mode in the bottom bar: **PNG + .nix** writes both files beside the backglass, **Save into B2S file** writes the DMD overlay into the backglass itself (see [Protect your files](#protect-your-files)). Then click the generate button and reopen the table from your usual frontend to check the score during play.
 
 | Orbit Run example | Filename |
 | --- | --- |
@@ -73,11 +74,13 @@ Open **Batch Processing**, use **Add Folder** for each location, and choose **In
 - **Needs Review** means you should double-click the row to inspect it in the editor. Generate individual corrections there.
 - **Skipped** includes missing artwork, unreadable files and existing outputs. Select a row to read the reason.
 
-Check the shared display settings, then choose **Generate Ready Items** and confirm. **Cancel** stops after the current file. [Walk through the batch example](docs/USER_GUIDE.md#process-several-tables).
+Check the shared display settings — style, display source and dot dimensions — and the **PNG + .nix** / **Save into B2S file** output mode, then choose **Generate Ready Items** and confirm. In-file mode skips files that already contain authored `<Displays>` entries and backs every file up before writing. A chime plays when the run finishes, so you can hear it from another room. **Cancel** stops after the current file. [Walk through the batch example](docs/USER_GUIDE.md#process-several-tables).
 
 ## Protect your files
 
 If either output already exists, batch mode skips the pair by default. The editor asks before replacing files. An approved replacement creates timestamped backups and verifies them with SHA-256. To undo it, set aside the generated pair and restore each backup under its original name. [Recovery steps](docs/USER_GUIDE.md#restore-previous-files)
+
+**Save into B2S file** deliberately changes the original. The builder rewrites only the `<Displays>` section — every other byte, including the embedded base64 artwork, stays untouched — and installs a SHA-256-verified `.bak-` copy before replacing the file. The editor loads an existing overlay as its starting point; batch skips files whose `<Displays>` section already carries entries.
 
 ## If something looks wrong
 
@@ -85,7 +88,7 @@ If either output already exists, batch mode skips the pair by default. The edito
 | --- | --- |
 | Artwork missing | Keep the PNG beside the layout and check the unquoted `Image: ./filename.png` path. |
 | Scores misplaced | Check the selected image and the DMD rectangle in the editor. |
-| Artwork appears without scores | Verify the table’s PinMAME display ID and dot dimensions. |
+| Artwork appears without scores | Verify the display source selection and dot dimensions. |
 | A different presentation appears | Check which layout and renderer supply ScoreView before changing global settings. |
 
 The exported image is static. B2S lighting and animations stay in the source file. The builder cannot determine every ROM’s display, combine independent live renderers, or configure VPX. The [troubleshooting guide](docs/TROUBLESHOOTING.md) separates file issues from playback settings.

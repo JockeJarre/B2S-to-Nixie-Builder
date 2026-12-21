@@ -2,7 +2,9 @@ B2S to Nixie FullDMD Layout Builder 1.1.0
 ========================================
 
 Create a static FullDMD background and a Nixie ScoreView layout with a
-PinMAME DMD over it. The builder reads the .directb2s without changing it.
+live display over it. The builder reads the .directb2s or .B2SPro without
+changing it. An opt-in mode can write the DMD overlay into the B2S file
+itself, after a verified backup.
 
 Quick start
 -----------
@@ -10,8 +12,9 @@ Quick start
 1. Extract all three release files into one folder. Double-click
    Launch-B2S-to-Nixie.bat. You need Python 3 with Tkinter and Pillow.
    If Pillow is missing, the launcher tries to install it with pip.
-2. Open the table's .directb2s. Check the Embedded image list. DMDImage
-   is preferred. Some files only contain a backglass or a thumbnail.
+2. Open the table's .directb2s or .B2SPro. Check the Embedded image list.
+   DMDImage is preferred. Some files only contain a backglass or a
+   thumbnail.
 3. Review the green rectangle. Auto-detect looks for dark horizontal
    openings with consistent edges on all four sides. It can find an
    opening connected to dark artwork and accepts ratios other than 4:1.
@@ -20,11 +23,18 @@ Quick start
    scan again. If no opening is found, drag across the preview or type
    X, Y, W and H and click Apply typed rectangle. Uncheck Lock drag
    selection to 4:1 for freehand proportions. The lock only affects drags.
-5. Choose the DMD style and check both output names. Scroll the settings
-   panel to reach the filename fields on smaller screens.
-6. Click Generate PNG + .nix in the bottom bar. Both files go beside the
-   selected .directb2s. Opening, detecting and editing in the GUI do not
-   write any output. Close the active table before replacing its files.
+5. Choose the DMD style, the display source and both output names. The
+   display source pulldown defaults to (omit), which lets VPX bind the
+   table's default display. It also lists the standard controller URIs
+   (default, VPMU, Serum, PinMAME, FlexDMD, segment) and accepts custom
+   ctrl:// URIs. Scroll the settings panel to reach the remaining fields
+   on smaller screens.
+6. Choose the output mode in the bottom bar: PNG + .nix or Save into B2S
+   file (see below). Then click Generate PNG + .nix or Save into B2S
+   file. In PNG + .nix mode both files go beside the selected backglass.
+   A chime plays when generation finishes. Opening, detecting and editing
+   in the GUI do not write any output. Close the active table before
+   replacing its files.
 
 Batch processing
 ----------------
@@ -57,7 +67,7 @@ Batch processing
    to the list. Manual changes are not applied to other tables. A file
    opened for manual correction stays out of automatic generation for
    this scan. Finish any unsaved edits before opening another table.
-5. Check the shared style, display ID and dot dimensions. A batch uses one
+5. Check the shared style, display source and dot dimensions. A batch uses one
    set of options for all Ready items. Group tables needing other controller
    settings separately. Automatic detection cannot verify the ROM, controller
    or actual ScoreView ownership.
@@ -68,10 +78,34 @@ Batch processing
    rows are generated. The builder checks the source and output state
    again. Changed items require a new scan. Each existing output gets
    a timestamped backup verified by SHA-256 before the pair is written.
-7. Cancel stops after the current file. Completed outputs remain in place.
+7. Choose the output mode before generating: PNG + .nix, or Save into B2S
+   file. In-file mode skips files that already contain authored Displays
+   entries and backs every file up before writing. A chime plays when the
+   run finishes.
+8. Cancel stops after the current file. Completed outputs remain in place.
    A cancelled scan must be repeated before generating. The final summary
-   counts generated, skipped, failed and review-required rows. Select a row
+   counts generated, saved, skipped, failed and review-required rows. Select a row
    for backup names or errors. Rescan before starting another batch.
+
+Save into the B2S file
+----------------------
+
+Select Save into B2S file in the bottom bar (editor or batch) to write the
+DMD overlay into the backglass itself instead of creating sidecar files.
+This is the only mode that changes the original, so the builder asks for
+confirmation first.
+
+- Only the Displays section is rewritten. Every other byte, including the
+  embedded base64 artwork, stays untouched, and the file's encoding
+  (UTF-8 or UTF-16) is preserved.
+- A SHA-256-verified backup such as Table.directb2s.bak-20261221-153000-123456
+  is created before the file is replaced. To undo, copy the backup back
+  under its original name.
+- If the file already defines a DMD overlay, the editor loads its
+  rectangle, style, dots and source as the starting point. Auto-detect
+  still works.
+- The B2S-Pro plugin itself refuses to write into .B2SPro files. This
+  builder saves into both .directb2s and .B2SPro files.
 
 Position and size
 -----------------
@@ -123,18 +157,21 @@ the .bak-... suffix. Keep the PNG and .nix from the same generation together.
 Nixie compatibility
 -------------------
 
-Defaults are Neon Plasma, PinMAME display ID 0 and 128 x 32 dots. The DMD
-uses Src: ctrl://PinMAME/display?id=0 by default. Check the controller and
-dimensions for unusual tables. The six supported styles are Neon Plasma,
-Red LED, Green LED, Yellow LED, Generic Plasma and Generic LED. Exactly
-one is active. Legacy VPX remains a commented reference only because
-VPX 10.9 build 7328 rejects it as an active style. It is unavailable in
-the GUI and command line.
+Defaults are Neon Plasma, display source (omit) and 128 x 32 dots. With
+(omit) the layout carries no Src line and Nixie binds the table's
+automatic default display. Any other selection — a standard URI such as
+Src: ctrl://PinMAME/display?id=0 or a custom ctrl:// URI — is written
+verbatim. Check the controller and dimensions for unusual tables. The six
+supported styles are Neon Plasma, Red LED, Green LED, Yellow LED, Generic
+Plasma and Generic LED. Exactly one is active. Legacy VPX remains a
+commented reference only because VPX 10.9 build 7328 rejects it as an
+active style. It is unavailable in the GUI and command line.
 
 The PNG captures static art only. Dynamic bulbs and animations remain
 in the original B2S file. Nixie needs to be enabled and own ScoreView
 for the layout to appear. The builder does not change VPX settings,
-renderer priority, plugins or table files.
+renderer priority or plugins. Only the opt-in Save into B2S file mode
+modifies the table file itself.
 
 Command line
 ------------
@@ -144,5 +181,7 @@ Command line
 
 Supplying --rect writes the output directly using the given coordinates.
 Existing outputs are refused unless you add --backup-existing. Use --image
-to select an embedded image by XML element name. The optional --style,
---display-id and --dots arguments override the defaults.
+to select an embedded image by XML element name. The optional --source,
+--style and --dots arguments override the defaults. --source takes a
+ctrl:// URI (for example ctrl://PinMAME/display?id=0) or (omit) for the
+plugin's automatic default display.
