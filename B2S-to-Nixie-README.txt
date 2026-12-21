@@ -117,6 +117,9 @@ it starts.
   editor remembers the position of every image you placed, switching
   images restores it, and saving writes one DMD record per positioned
   image (ScoreView on DMD art, Backglass on backglass art).
+- The DMD and Backglass buttons above the image list jump to that
+  artwork; a kind the file lacks stays greyed out. The backglass art is
+  shown first when present. The dropdown still lists every image.
 - The B2S-Pro plugin itself refuses to write into .B2SPro files. This
   builder saves into both .directb2s and .B2SPro files.
 

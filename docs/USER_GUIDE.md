@@ -25,7 +25,8 @@ Close the table before replacing any files. Click **Open B2S file…** and choos
 
 1. Look at the **Embedded image** list. In the example, `DMDImage` is 1920 × 1080. This is the artwork resolution.
 2. Check that the picture is the intended score panel. A tall `BackglassImage` is usually for the backglass screen. A thumbnail will look blurry. A file may contain no separate FullDMD artwork.
-3. Changing images clears the previous rectangle and starts detection again. The whole picture scales to fit. Empty margins around it are normal.
+3. The **DMD** and **Backglass** buttons above the list jump straight to that artwork; a kind the file does not contain stays greyed out. The backglass art is shown first when the file has one, since that is the view you position most often. The dropdown below still lists every embedded image, including duplicates and extras.
+4. Each image remembers its own rectangle, so switching between them never clears the position you already set. The whole picture scales to fit. Empty margins around it are normal.
 
 ## Check the opening
 

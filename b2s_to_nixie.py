@@ -514,6 +514,13 @@ def overlay_image_index(pictures: list[PictureCandidate], target: str):
     return None
 
 
+# Quick-switch buttons in the editor sidebar: (key, label, element name).
+# These are the two artworks that receive a <DMD> overlay; the dropdown
+# still lists every other embedded image.
+IMAGE_QUICK_KINDS = (("dmd", "DMD", "dmdimage"),
+                     ("back", "Backglass", "backglassimage"))
+
+
 def overlay_view_dims(pictures: list[PictureCandidate], target: str):
     """Dimensions of the artwork the plugin renders the target view on, or None."""
     index = overlay_image_index(pictures, target)
@@ -1395,6 +1402,9 @@ def create_app(initial_file: Path | None = None):
             # pixels), so positioning DMD art and backglass art side by side
             # never removes the other one.
             self.rects_by_image: dict[int, tuple[int, int, int, int]] = {}
+            # Index into self.pictures for each quick-switch button kind;
+            # filled by refresh_image_buttons() on every file load.
+            self.image_button_index: dict[str, int | None] = {}
             self.detections: list[Detection] = []
             self.detection_index = 0
             self.drag_start: tuple[int, int] | None = None
@@ -1524,9 +1534,20 @@ def create_app(initial_file: Path | None = None):
                 side_window, width=event.width))
 
             ttk.Label(side, text="Embedded image").pack(anchor="w")
+            # Quick-switch buttons for the image kinds that get positioned;
+            # a kind the file does not contain stays greyed out.
+            self.image_buttons_frame = ttk.Frame(side)
+            self.image_buttons_frame.pack(fill="x", pady=(2, 3))
+            self.image_buttons = {}
+            for key, label, _ in IMAGE_QUICK_KINDS:
+                btn = ttk.Button(self.image_buttons_frame, text=label,
+                                 command=lambda k=key: self.quick_switch(k),
+                                 state="disabled")
+                btn.pack(side="left", fill="x", expand=True, padx=(0, 3))
+                self.image_buttons[key] = btn
             self.source_menu = ttk.Combobox(side, textvariable=self.source_choice,
                                             state="readonly", width=36)
-            self.source_menu.pack(fill="x", pady=(2, 7))
+            self.source_menu.pack(fill="x", pady=(0, 7))
             self.source_menu.bind("<<ComboboxSelected>>", self.select_image)
 
             ttk.Label(side, text="Check the suggested opening or drag a new rectangle.",
@@ -1625,7 +1646,11 @@ def create_app(initial_file: Path | None = None):
                 f"{desc}  [image {i}]" if descriptions.count(desc) > 1 else desc
                 for i, desc in enumerate(descriptions, 1)
             ]
-            self.source_menu.current(0)
+            self.refresh_image_buttons()
+            # Backglass art is the most interesting view to position, so it
+            # is selected first when the file contains it.
+            default = self.image_button_index.get("back")
+            self.source_menu.current(default if default is not None else 0)
             self.nix_name.set(suggest_nix_name(source))
             self.png_name.set(suggest_png_name(source))
             # A file that already configures overlays starts from those values
@@ -1697,6 +1722,23 @@ def create_app(initial_file: Path | None = None):
                     self.dots_x.set(str(wide))
                     self.dots_y.set(str(high))
             self.dmd_source.set(attrs.get("source") or OMIT_SOURCE)
+
+        def refresh_image_buttons(self):
+            """Enable each quick-switch button whose image kind the file has."""
+            for key, _, element in IMAGE_QUICK_KINDS:
+                idx = next((i for i, pic in enumerate(self.pictures)
+                            if pic.element_name.lower() == element), None)
+                self.image_button_index[key] = idx
+                self.image_buttons[key].configure(
+                    state="normal" if idx is not None else "disabled")
+
+        def quick_switch(self, key):
+            """Jump the embedded-image selection to a quick-switch button kind."""
+            idx = self.image_button_index.get(key)
+            if idx is None:
+                return
+            self.source_menu.current(idx)
+            self.select_image()
 
         def select_image(self, _event=None, autodetect=True):
             idx = self.source_menu.current()

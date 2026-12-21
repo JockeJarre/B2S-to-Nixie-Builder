@@ -269,6 +269,7 @@ class Builder(unittest.TestCase):
         app = self.app()
         app.output_mode.set("b2s")
         app.update_mode()
+        self.use_dmd(app)
         app.set_rect((100, 70, 600, 150), "DMD opening placed.")
         app.source_menu.current(1)
         app.select_image()
@@ -297,6 +298,7 @@ class Builder(unittest.TestCase):
     def test_gui_save_into_b2s(self):
         app = self.app()
         self.source_written = True
+        self.use_dmd(app)
         self.assertEqual(app.generate_button.cget("text"), "Generate PNG + .nix")
         app.output_mode.set("b2s")
         app.update_mode()
@@ -382,9 +384,17 @@ class Builder(unittest.TestCase):
         self.assertEqual(app.canvas.coords("selection"),
                          [ox + x*sx, oy + y*sy, ox + (x+w)*sx, oy + (y+h)*sy])
 
+    def use_dmd(self, app):
+        # The default view is the backglass art; tests that position DMD
+        # art select it explicitly, just like the sidebar buttons do.
+        app.source_menu.current(0)
+        app.select_image()
+        app.root.update()
+
     def test_gui_keys(self):
         app = self.app()
         root = app.root
+        self.use_dmd(app)
         app.canvas.focus_force()
         root.update()
         self.check_box(app, (100, 70, 600, 150))
@@ -422,6 +432,10 @@ class Builder(unittest.TestCase):
     def test_preview_mouse_and_fallback(self):
         app = self.app()
         app.canvas.focus_force()
+        # The default view is the backglass art; switch to the DMD art and
+        # back so the switch itself is exercised.
+        app.source_menu.current(0)
+        app.source_menu.event_generate("<<ComboboxSelected>>")
         app.source_menu.current(1)
         app.source_menu.event_generate("<<ComboboxSelected>>")
         app.root.update()
@@ -460,6 +474,43 @@ class Builder(unittest.TestCase):
         with Image.open(self.folder / PNG) as png:
             self.assertEqual(png.size, (1920, 1080))
 
+    def test_quick_switch_buttons(self):
+        # The fixture has a DMD image and a backglass image.
+        app = self.app()
+        app.root.update()
+        # Backglass art is shown first.
+        self.assertEqual(app.current.element_name, "BackglassImage")
+        self.assertEqual(app.source_menu.current(), 1)
+        # Both buttons are live because the file has both kinds.
+        self.assertFalse(app.image_buttons["dmd"].instate(["disabled"]))
+        self.assertFalse(app.image_buttons["back"].instate(["disabled"]))
+        # Switching to the DMD art and back works both ways.
+        app.image_buttons["dmd"].invoke()
+        app.root.update()
+        self.assertEqual(app.current.element_name, "DMDImage")
+        self.check_box(app, (100, 70, 600, 150))
+        app.image_buttons["back"].invoke()
+        app.root.update()
+        self.assertEqual(app.current.element_name, "BackglassImage")
+        # The combobox still reflects the button choice.
+        self.assertEqual(app.source_menu.current(), 1)
+
+    def test_quick_switch_button_greyed_when_kind_absent(self):
+        # A file with only DMD art greys out the Backglass button and shows
+        # the DMD art by default.
+        self.source_written = True
+        tree = ET.parse(self.source)
+        images = tree.getroot().find("Images")
+        for node in [c for c in images if c.tag == "BackglassImage"]:
+            images.remove(node)
+        tree.write(self.source)
+        app = self.app()
+        app.root.update()
+        self.assertTrue(app.image_buttons["back"].instate(["disabled"]))
+        self.assertFalse(app.image_buttons["dmd"].instate(["disabled"]))
+        self.assertEqual(app.current.element_name, "DMDImage")
+        self.check_box(app, (100, 70, 600, 150))
+
     def press(self, app, keysym, state=0, widget=None):
         """Send a key through the real bindings, or straight to the handler
         when event_generate cannot express the combination (synthetic Shift +
@@ -479,6 +530,7 @@ class Builder(unittest.TestCase):
     def test_gui_resize_keys_and_loupe(self):
         app = self.app()
         root = app.root
+        self.use_dmd(app)
         app.canvas.focus_force()
         root.update()
         self.check_box(app, (100, 70, 600, 150))
@@ -573,6 +625,7 @@ class Builder(unittest.TestCase):
 
     def test_styles_and_backups(self):
         app = self.app()
+        self.use_dmd(app)
         self.assertEqual(app.style.get(), b.NO_STYLE)
         self.assertEqual(app.png_name.get(), PNG)
         app.png_name.set("Edited.png")
@@ -617,6 +670,7 @@ class Builder(unittest.TestCase):
     def check_dpi(self, dpi):
         app = self.app(dpi)
         root = app.root
+        self.use_dmd(app)
         for size in ("800x480", "1024x600", "1160x700"):
             root.geometry(size)
             root.update()
