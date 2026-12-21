@@ -259,21 +259,30 @@ def resize_rectangle(rect, dw, dh, image_width, image_height):
 
 
 def dark_boost_image(img):
-    """False-colour near-identical dark tones so they stand out wildly.
+    """False-colour the image so similar tones separate completely.
 
-    Luminance is stretched hard in the dark zone and painted as a fully
-    saturated hue that jumps across the colour wheel: every one-level
-    luminance step becomes a completely different colour, so a black DMD
-    opening separates from dark art that all looks alike. Display only -
-    detection and exports always use the original pixels.
+    Luminance is quantised into flat bands - every pixel in a band gets
+    exactly the same colour - and each band is painted with a fully
+    saturated hue, so identical tones stay identical while neighbouring
+    tones become completely different colours. The dark zone gets the
+    finest bands, where the DMD opening lives. Display only - detection
+    and exports always use the original pixels.
     """
     lum = img.convert("L")
-    # 0..48 covers the whole 0..255 scale, so tiny dark-tone differences
-    # become big hue jumps; brighter tones stay compressed.
-    lum = lum.point([min(255, i * 255 // 48) for i in range(256)])
-    # 199 is coprime with 256, so neighbouring luminance steps land on
-    # completely different hues instead of drifting through a rainbow.
-    hue = lum.point([(i * 199) % 256 for i in range(256)])
+
+    def band_of(i):
+        # Width 2 in the dark zone (0..63), 4 up to 159, 8 above:
+        # fine separation where it matters, calm gradients up top.
+        if i < 64:
+            return i // 2
+        if i < 160:
+            return 32 + (i - 64) // 4
+        return 56 + (i - 160) // 8
+
+    band = lum.point([band_of(i) for i in range(256)])
+    # 99 is coprime with 256, so every band lands on its own hue and
+    # neighbouring bands are ~140 degrees apart on the colour wheel.
+    hue = band.point([(i * 99) % 256 for i in range(256)])
     blank = Image.new("L", lum.size, 255)
     out = Image.merge("HSV", (hue, blank, blank)).convert("RGB")
     if "A" in img.getbands():

@@ -134,9 +134,13 @@ class Builder(unittest.TestCase):
         self.assertEqual(b.nudge_rectangle(rect, -100, 100, 100, 100), (0, 60, 40, 40))
 
     def test_dark_boost_image(self):
-        # Near-identical dark tones must come out as completely
-        # different colours.
+        # Identical tones keep exactly the same colour ...
         img = Image.new("RGB", (2, 1))
+        img.putdata([(5, 5, 5), (5, 5, 5)])
+        boosted = b.dark_boost_image(img)
+        self.assertEqual(boosted.getpixel((0, 0)), boosted.getpixel((1, 0)))
+        # ... while near-identical dark tones come out completely
+        # different.
         img.putdata([(5, 5, 5), (8, 8, 8)])
         boosted = b.dark_boost_image(img)
         first, second = boosted.getpixel((0, 0)), boosted.getpixel((1, 0))
