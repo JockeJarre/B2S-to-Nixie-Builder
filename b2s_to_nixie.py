@@ -1472,10 +1472,14 @@ def create_app(initial_file: Path | None = None):
             for key in ("Left", "Right", "Up", "Down"):
                 for modifier in ("", "Shift-", "Control-", "Control-Shift-"):
                     self.root.bind(f"<{modifier}{key}>", self.nudge_from_key)
-            # + / - (main row and numpad) grow or shrink the selection.
-            # The unmodified pattern matches every state; the handler
-            # checks the Shift bit itself for the 10 px step.
-            for key in ("plus", "minus", "KP_Add", "KP_Subtract"):
+            # + / - (main row and numpad) resize the selection in 1 px
+            # steps: bare keys change both edges, Shift the width only
+            # and Ctrl the height only. The unmodified pattern matches
+            # every state; the handler inspects the modifier bits itself.
+            # On a US layout the bare + key reports Tk keysym "equal"
+            # and Shift + - reports "underscore".
+            for key in ("plus", "minus", "equal", "underscore",
+                        "KP_Add", "KP_Subtract"):
                 self.root.bind(f"<Key-{key}>", self.resize_from_key)
             # The magnifier is docked in the bottom-right corner of the
             # window, above the bottom bar: re-dock it when the window
@@ -1528,7 +1532,7 @@ def create_app(initial_file: Path | None = None):
                             command=self.toggle_loupe).pack(anchor="w")
             ttk.Checkbutton(side, text="High contrast preview", variable=self.high_contrast,
                             command=self.toggle_contrast).pack(anchor="w")
-            ttk.Label(side, text="Arrows move • + / − resize\nCtrl + arrows resize one edge\nAdd Shift for 10 px instead of 1 px.",
+            ttk.Label(side, text="Arrows move • + / − resize\nShift + / − width only\nCtrl + / − height only\nCtrl + arrows resize one edge",
                       foreground="#135f45", justify="left", wraplength=side_width-50).pack(anchor="w", pady=(6, 0))
             ttk.Label(side, text="Nixie DMD style").pack(anchor="w", pady=(12,2))
             ttk.Combobox(side, textvariable=self.style, state="readonly", values=STYLE_OPTIONS).pack(fill="x")
@@ -1769,7 +1773,13 @@ def create_app(initial_file: Path | None = None):
             return "break"
 
         def resize_from_key(self, event):
-            """Grow or shrink the selection with + / - (Shift: 10 px steps)."""
+            """Resize the selection with + / - keys, always in 1 px steps.
+
+            Bare keys change both edges from the top left; Shift restricts
+            the change to the width and Ctrl to the height. Tk reports the
+            bare + key as "equal" and Shift + - as "underscore" on a US
+            layout, so those keysyms are accepted too.
+            """
             if self.current is None or self.rect is None:
                 return
             # Same exclusion list as the arrow keys: never steal + and -
@@ -1779,17 +1789,27 @@ def create_app(initial_file: Path | None = None):
                 "Scale", "TScale", "Listbox", "Scrollbar", "TScrollbar",
             ):
                 return
-            if event.keysym in ("plus", "KP_Add"):
+            if event.keysym in ("plus", "equal", "KP_Add"):
                 delta = 1
-            elif event.keysym in ("minus", "KP_Subtract"):
+            elif event.keysym in ("minus", "underscore", "KP_Subtract"):
                 delta = -1
             else:
                 return
-            step = 10 if (event.state & 0x0001) else 1
-            adjusted = resize_rectangle(self.rect, delta * step, delta * step,
+            shift = bool(event.state & 0x0001)
+            ctrl = bool(event.state & 0x0004)
+            dx = dy = delta
+            if shift != ctrl:
+                dx, dy = (delta, 0) if shift else (0, delta)
+            adjusted = resize_rectangle(self.rect, dx, dy,
                                         self.current.width, self.current.height)
-            self.set_rect(adjusted, "Growing the selection from the top left." if delta > 0
-                          else "Shrinking the selection toward the top left.")
+            if dx and dy:
+                what = "both edges"
+            elif dx:
+                what = "the width"
+            else:
+                what = "the height"
+            self.set_rect(adjusted, f"{'Growing' if delta > 0 else 'Shrinking'} "
+                          f"{what} by 1 px from the top left.")
             return "break"
 
         def toggle_loupe(self):

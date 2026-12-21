@@ -137,7 +137,8 @@ out; it changes the view only, never the coordinates or the PNG.
   Arrows                Move by 1 pixel
   Shift + arrows        Move by 10 pixels
   + / -  (or numpad)    Grow / shrink by 1 pixel, both edges
-  Shift + + / -         Grow / shrink by 10 pixels
+  Shift + + / -         Change the width by 1 pixel
+  Ctrl + + / -          Change the height by 1 pixel
   Ctrl + Left / Right   Reduce / increase width by 1 pixel
   Ctrl + Up / Down      Reduce / increase height by 1 pixel
   Ctrl + Shift + arrows Resize by 10 pixels

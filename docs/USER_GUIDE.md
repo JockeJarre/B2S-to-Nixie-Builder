@@ -44,7 +44,8 @@ Click the preview once. Arrow keys continue to edit a text field while it has fo
 | Arrow | Move 1 |
 | Shift + arrow | Move 10 |
 | + or − (main row or numpad) | Grow or shrink by 1, both edges |
-| Shift + + or − | Grow or shrink by 10 |
+| Shift + + or − | Grow or shrink the width by 1 |
+| Ctrl + + or − | Grow or shrink the height by 1 |
 | Ctrl + Left or Right | Shrink or grow the width by 1 |
 | Ctrl + Up or Down | Shrink or grow the height by 1 |
 | Ctrl + Shift + arrow | Resize by 10 in the same direction |

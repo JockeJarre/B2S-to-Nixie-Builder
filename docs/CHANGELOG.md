@@ -13,7 +13,7 @@
 - The batch list can be sorted by any column: clicking a heading sorts it, clicking the same heading again reverses the order, and the active heading shows the direction. Rows keep their scan-order identity, so selection, editing and generation are unaffected.
 - A magnifier window (4×) is now docked in the bottom-right corner of the editor window and magnifies the artwork around the cursor so the position can be aligned pixel by pixel; the **Show magnifier** checkbox turns it off.
 - The **High contrast preview** checkbox stretches the tones and boosts the contrast of the preview and the magnifier so opening edges stand out while positioning; it never changes the saved rectangles or the exported PNG.
-- The selection can now be resized with **+** / **−** (main row or numpad), growing or shrinking both edges from the top left, with Shift for 10-pixel steps. Ctrl + arrows still resize a single edge.
+- The selection can now be resized with **+** / **−** (main row or numpad) in 1-pixel steps: bare keys grow or shrink both edges from the top left, **Shift** + / − changes only the width and **Ctrl** + / − only the height. Ctrl + arrows still resize a single edge.
 - Added an audible completion chime for batch runs and editor exports/saves.
 - The editor no longer shows confirmation or result dialogs when saving. A log strip above the bottom bar records every outcome, and a new **Make backup** checkbox (on by default) decides whether existing outputs are backed up before replacement. With it off, existing outputs are never replaced.
 

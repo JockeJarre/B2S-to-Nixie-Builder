@@ -458,9 +458,9 @@ class Builder(unittest.TestCase):
 
     def press(self, app, keysym, state=0, widget=None):
         """Send a key through the real bindings, or straight to the handler
-        when event_generate cannot express the combination (Shift + plus is
-        translated to asterisk by synthetic events, KP keys are not
-        synthesizable at all)."""
+        when event_generate cannot express the combination (synthetic Shift +
+        plus becomes asterisk, synthetic equal and KP keys do not dispatch
+        at all)."""
         if widget is None:
             app.canvas.event_generate("<KeyPress-" + keysym + ">", state=state)
             app.root.update()
@@ -478,19 +478,33 @@ class Builder(unittest.TestCase):
         app.canvas.focus_force()
         root.update()
         self.check_box(app, (100, 70, 600, 150))
-        # + / - grow and shrink the selection by 1 px from the top left.
+        # Bare keys change both edges by 1 px from the top left.
         self.press(app, "plus")
         self.check_box(app, (100, 70, 601, 151))
         self.press(app, "minus")
         self.check_box(app, (100, 70, 600, 150))
-        # Shift makes the step 10 px; the numpad keys do the same.
-        self.press(app, "plus", state=1, widget=app.canvas)
-        self.check_box(app, (100, 70, 610, 160))
+        # On a US layout the bare + key reports the Tk keysym "equal".
+        self.press(app, "equal", widget=app.canvas)
+        self.check_box(app, (100, 70, 601, 151))
+        # Shift changes the width only (Shift + - is Tk keysym
+        # "underscore"), Ctrl the height only — always 1 px.
+        self.press(app, "underscore", state=1, widget=app.canvas)
+        self.check_box(app, (100, 70, 600, 151))
+        self.press(app, "equal", state=4, widget=app.canvas)
+        self.check_box(app, (100, 70, 600, 152))
+        # Both modifiers change both edges again.
+        self.press(app, "equal", state=5, widget=app.canvas)
+        self.check_box(app, (100, 70, 601, 153))
         self.press(app, "minus", state=1, widget=app.canvas)
-        self.check_box(app, (100, 70, 600, 150))
+        self.check_box(app, (100, 70, 600, 153))
+        self.press(app, "minus", state=4, widget=app.canvas)
+        self.check_box(app, (100, 70, 600, 152))
+        # Numpad keys change both edges.
         self.press(app, "KP_Add", widget=app.canvas)
+        self.check_box(app, (100, 70, 601, 153))
         self.press(app, "KP_Subtract", widget=app.canvas)
-        self.check_box(app, (100, 70, 600, 150))
+        self.check_box(app, (100, 70, 600, 152))
+        app.set_rect((100, 70, 600, 150), "Reset for the field test.")
         # Text fields keep their own + and -.
         entry = next(w for w in widgets(root) if w.winfo_class() == "TEntry")
         entry.focus_force()
