@@ -1101,14 +1101,17 @@ def create_app(initial_file: Path | None = None):
 
             table = ttk.Frame(win, padding=(10, 3))
             table.pack(fill="both", expand=True)
-            columns = (("Status", 110), ("Table / B2S", 240), ("FullDMD", 175),
-                       ("Opening · score · X, Y, W, H", 240), ("Existing", 100),
-                       ("Reason / result", 310), ("PNG", 270), ("Layout", 270))
-            self.tree = ttk.Treeview(table, columns=[c for c, _ in columns], show="headings",
+            self.columns = (("Status", 110), ("Table / B2S", 240), ("FullDMD", 175),
+                            ("Opening · score · X, Y, W, H", 240), ("Existing", 100),
+                            ("Reason / result", 310), ("PNG", 270), ("Layout", 270))
+            self.sort_column = None
+            self.sort_desc = False
+            self.tree = ttk.Treeview(table, columns=[c for c, _ in self.columns], show="headings",
                                      selectmode="browse")
             unit = max(1, font.nametofont("TkDefaultFont").measure("0") / 8)
-            for col, width in columns:
-                self.tree.heading(col, text=col, anchor="w")
+            for col, width in self.columns:
+                self.tree.heading(col, text=col, anchor="w",
+                                  command=lambda c=col: self.sort_by(c))
                 self.tree.column(col, width=round(width*unit), stretch=False)
             yscroll = ttk.Scrollbar(table, command=self.tree.yview)
             xscroll = ttk.Scrollbar(table, orient="horizontal", command=self.tree.xview)
@@ -1167,19 +1170,41 @@ def create_app(initial_file: Path | None = None):
                 self.folder_list.delete(index)
             self.invalidate()
 
+        def row_values(self, row):
+            return (row.status, row.source.name, row.artwork, row.detection,
+                    row.existing, row.reason, *row.names)
+
         def refresh(self):
             selected = self.tree.selection()
             self.tree.delete(*self.tree.get_children())
             self.detail.set("")
             visible = [self.previewed(r) for r in self.rows]
-            for i, row in enumerate(visible):
-                self.tree.insert("", "end", iid=str(i), values=(row.status, row.source.name,
-                                 row.artwork, row.detection, row.existing, row.reason, *row.names))
+            # Rows keep their scan-order index as tree id, so selection and
+            # editing still map to self.rows even when the list is sorted.
+            ordered = list(enumerate(visible))
+            if self.sort_column:
+                index = [c for c, _ in self.columns].index(self.sort_column)
+                ordered.sort(key=lambda pair: self.row_values(pair[1])[index].lower(),
+                             reverse=self.sort_desc)
+            for i, row in ordered:
+                self.tree.insert("", "end", iid=str(i), values=self.row_values(row))
+            for col, _ in self.columns:
+                arrow = (" ▼" if self.sort_desc else " ▲") if col == self.sort_column else ""
+                self.tree.heading(col, text=col + arrow)
             if selected and self.tree.exists(selected[0]):
                 self.tree.selection_set(selected[0])
                 self.tree.see(selected[0])
             self.summary.set(batch_summary(visible, self.finished))
             self.controls()
+
+        def sort_by(self, column):
+            """Sort the list by a column; clicking it again reverses the order."""
+            if self.sort_column == column:
+                self.sort_desc = not self.sort_desc
+            else:
+                self.sort_column = column
+                self.sort_desc = False
+            self.refresh()
 
         def update_detail(self, *_):
             self.detail_text.configure(state="normal")

@@ -48,8 +48,10 @@ Batch processing
 2. Click Scan. The scan is read-only. Overlapping selections are visited
    once. The scan skips nested links and junctions on supported Windows
    versions. Malformed or unsupported backglasses get a reason in the list.
-3. Check each status. Scroll sideways for more columns. Select a row for
-   the complete source path, proposed output names and any explanation.
+3. Check each status. Scroll sideways for more columns. Click any column
+   heading to sort the list by it; click the same heading again to
+   reverse the order. Select a row for the complete source path, proposed
+   output names and any explanation.
 
    Ready          One suitable DMD image and one strong opening.
    Needs Review   Uncertain art, unusual dimensions, weak or multiple

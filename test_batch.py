@@ -511,6 +511,63 @@ class BatchTests(unittest.TestCase):
         batch.close()
         self.assertEqual(errors, [])
 
+    def test_gui_batch_sort(self):
+        gc.collect()
+        root = tk.Tk()
+        root.attributes("-alpha", 0.0)
+        root.tk.call("tk", "scaling", 144/72)
+        self.addCleanup(root.destroy)
+        errors = []
+        root.report_callback_exception = lambda *args: errors.append(args[1])
+        with patch.object(tk, "Tk", return_value=root):
+            app = b.create_app()
+        root.update()
+        app.batch_button.invoke()
+        batch = app.batch
+        batch.window.attributes("-alpha", 0.0)
+        batch.window.geometry("900x540")
+        root.update()
+        child = self.base / "Sorted"
+        for name in ("Zebra", "Apple", "Mango"):
+            fixture(child, name)
+        with patch.object(filedialog, "askdirectory", return_value=child):
+            batch.add_button.invoke()
+        batch.scan_button.invoke()
+        self.wait(batch)
+        root.update()
+
+        def tree_names():
+            return [batch.tree.set(i, "Table / B2S") for i in batch.tree.get_children()]
+
+        self.assertEqual(sorted(tree_names()),
+                         ["Apple.directb2s", "Mango.directb2s", "Zebra.directb2s"])
+        # Clicking the heading sorts by that column; the arrow marks the active one.
+        batch.window.tk.call(batch.tree.heading("Table / B2S", "command"))
+        root.update()
+        self.assertEqual(tree_names(), ["Apple.directb2s", "Mango.directb2s", "Zebra.directb2s"])
+        self.assertEqual(batch.tree.heading("Table / B2S", "text"), "Table / B2S ▲")
+        # Clicking the same heading again reverses the order.
+        batch.sort_by("Table / B2S")
+        root.update()
+        self.assertEqual(tree_names(), ["Zebra.directb2s", "Mango.directb2s", "Apple.directb2s"])
+        self.assertEqual(batch.tree.heading("Table / B2S", "text"), "Table / B2S ▼")
+        # Another column sorts independently and moves the arrow.
+        batch.sort_by("Status")
+        root.update()
+        self.assertEqual(batch.tree.heading("Table / B2S", "text"), "Table / B2S")
+        self.assertEqual(batch.tree.heading("Status", "text"), "Status ▲")
+        # Selection and editing still map to the right row after sorting.
+        batch.sort_by("Table / B2S")
+        target = next(r for r in batch.rows if r.source.stem == "Mango")
+        batch.tree.selection_set(str(batch.rows.index(target)))
+        root.update()
+        self.assertIn("Mango", batch.detail.get())
+        batch.edit_button.invoke()
+        root.update()
+        self.assertEqual(app.source.stem, "Mango")
+        batch.close()
+        self.assertEqual(errors, [])
+
     def test_installed_samples_read_only(self):
         if not os.environ.get("NIXIE_TEST_TABLES"):
             self.skipTest("Optional sample directory not configured")

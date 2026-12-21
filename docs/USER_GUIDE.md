@@ -97,7 +97,7 @@ Note that the B2S-Pro plugin itself refuses to write into `.B2SPro` files. This 
 Start with a small group that uses the same display source and dot dimensions. Finish any unsaved single-table edits before opening another table.
 
 1. Click **Batch Processing**. Click **Add Folder** once per folder. For a whole Tables directory, add the parent and check **Include subfolders**. **Remove** changes only the list.
-2. Click **Scan**. Overlapping roots are handled once. Scanning writes no files. Select a row for its full path and proposed filenames. Scroll right for additional columns.
+2. Click **Scan**. Overlapping roots are handled once. Scanning writes no files. Select a row for its full path and proposed filenames. Scroll right for additional columns. Click any column heading to sort the list by it — click the same heading again to reverse the order; the active heading shows the direction. Sorting only rearranges the view: selection, **Open in Editor** and generation still follow the original rows.
 
 ![Batch scan of five demonstration files, with two Ready, two Skipped and one Needs Review](images/batch.png)
 
