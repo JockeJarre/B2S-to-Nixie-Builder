@@ -11,6 +11,8 @@
 - The editor loads an existing `<DMD>` overlay — rectangle, style, dots and source — as its starting point; auto-detect still works.
 - The editor can now position DMD art and backglass art at the same time: every image remembers its own rectangle, switching images restores it instead of clearing it, and saving into the file writes one `<DMD>` record per positioned image (ScoreView on DMD art, Backglass on backglass art). Files that already carry several records are restored on load.
 - The batch list can be sorted by any column: clicking a heading sorts it, clicking the same heading again reverses the order, and the active heading shows the direction. Rows keep their scan-order identity, so selection, editing and generation are unaffected.
+- A magnifier window (4×) now follows the mouse over the editor preview so the cursor position can be aligned pixel by pixel; the **Show magnifier** checkbox turns it off.
+- The selection can now be resized with **+** / **−** (main row or numpad), growing or shrinking both edges from the top left, with Shift for 10-pixel steps. Ctrl + arrows still resize a single edge.
 - Added an audible completion chime for batch runs and editor exports/saves.
 - The editor no longer shows confirmation or result dialogs when saving. A log strip above the bottom bar records every outcome, and a new **Make backup** checkbox (on by default) decides whether existing outputs are backed up before replacement. With it off, existing outputs are never replaced.
 

@@ -127,17 +127,23 @@ The entire image is centered and scaled proportionally. Empty margins
 are normal. The PNG keeps the source resolution. All coordinates use
 original image pixels measured from the upper left.
 
-Click the preview to return keyboard focus after editing a field.
+Click the preview to return keyboard focus after editing a field. A
+magnifier window follows the mouse over the artwork and shows the
+pixels around the cursor at 4x, so the exact position stays visible;
+the Show magnifier checkbox turns it off.
 
   Arrows                Move by 1 pixel
   Shift + arrows        Move by 10 pixels
+  + / -  (or numpad)    Grow / shrink by 1 pixel, both edges
+  Shift + + / -         Grow / shrink by 10 pixels
   Ctrl + Left / Right   Reduce / increase width by 1 pixel
   Ctrl + Up / Down      Reduce / increase height by 1 pixel
   Ctrl + Shift + arrows Resize by 10 pixels
 
 Resizing keeps X and Y fixed. All rectangles must fit within the image
-and be at least 4 x 4 pixels. Arrow keys keep their normal behavior in
-text fields. The same shortcuts work on drawn and detected selections.
+and be at least 4 x 4 pixels. Arrow and + / - keys keep their normal
+behavior in text fields. The same shortcuts work on drawn and detected
+selections.
 
 File names and backups
 ----------------------

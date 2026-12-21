@@ -43,11 +43,15 @@ Click the preview once. Arrow keys continue to edit a text field while it has fo
 | --- | --- |
 | Arrow | Move 1 |
 | Shift + arrow | Move 10 |
+| + or − (main row or numpad) | Grow or shrink by 1, both edges |
+| Shift + + or − | Grow or shrink by 10 |
 | Ctrl + Left or Right | Shrink or grow the width by 1 |
 | Ctrl + Up or Down | Shrink or grow the height by 1 |
 | Ctrl + Shift + arrow | Resize by 10 in the same direction |
 
 Resizing keeps the top-left corner fixed. The drag lock does not constrain the keyboard. To keep a 4:1 rectangle in this example, press **Shift + Right** twice, **Down** five times, **Ctrl + Shift + Left** four times and **Ctrl + Shift + Up** once. This moves the left and right edges in by 20 pixels and the top and bottom edges in by 5 pixels.
+
+A magnifier window follows the mouse over the preview and shows the artwork around the cursor at 4× magnification, so edges can be aligned pixel by pixel while drawing or nudging. The **Show magnifier** checkbox in the sidebar turns it off.
 
 ![Keyboard-adjusted rectangle inside the border at X 182, Y 596, width 1556 and height 389](images/adjustment.png)
 

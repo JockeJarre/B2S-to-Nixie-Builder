@@ -440,6 +440,75 @@ class Builder(unittest.TestCase):
         with Image.open(self.folder / PNG) as png:
             self.assertEqual(png.size, (1920, 1080))
 
+    def press(self, app, keysym, state=0, widget=None):
+        """Send a key through the real bindings, or straight to the handler
+        when event_generate cannot express the combination (Shift + plus is
+        translated to asterisk by synthetic events, KP keys are not
+        synthesizable at all)."""
+        if widget is None:
+            app.canvas.event_generate("<KeyPress-" + keysym + ">", state=state)
+            app.root.update()
+            return
+        class Event:
+            pass
+        event = Event()
+        event.keysym, event.state, event.widget = keysym, state, widget
+        app.resize_from_key(event)
+        app.root.update()
+
+    def test_gui_resize_keys_and_loupe(self):
+        app = self.app()
+        root = app.root
+        app.canvas.focus_force()
+        root.update()
+        self.check_box(app, (100, 70, 600, 150))
+        # + / - grow and shrink the selection by 1 px from the top left.
+        self.press(app, "plus")
+        self.check_box(app, (100, 70, 601, 151))
+        self.press(app, "minus")
+        self.check_box(app, (100, 70, 600, 150))
+        # Shift makes the step 10 px; the numpad keys do the same.
+        self.press(app, "plus", state=1, widget=app.canvas)
+        self.check_box(app, (100, 70, 610, 160))
+        self.press(app, "minus", state=1, widget=app.canvas)
+        self.check_box(app, (100, 70, 600, 150))
+        self.press(app, "KP_Add", widget=app.canvas)
+        self.press(app, "KP_Subtract", widget=app.canvas)
+        self.check_box(app, (100, 70, 600, 150))
+        # Text fields keep their own + and -.
+        entry = next(w for w in widgets(root) if w.winfo_class() == "TEntry")
+        entry.focus_force()
+        root.update()
+        self.assertIs(root.focus_get(), entry)
+        self.press(app, "plus", widget=entry)
+        self.check_box(app, (100, 70, 600, 150))
+        # The minimum side never shrinks below 4 px.
+        app.set_rect((10, 10, 4, 4), "Tiny.")
+        self.press(app, "minus", widget=app.canvas)
+        self.check_box(app, (10, 10, 4, 4))
+        self.press(app, "plus", widget=app.canvas)
+        self.check_box(app, (10, 10, 5, 5))
+        # The magnifier window appears under the mouse and follows it.
+        self.assertIsNone(app.loupe_win)
+        ox, oy, sw, sh = app.preview_bounds
+        app.canvas.event_generate("<Motion>", x=ox + sw // 2, y=oy + sh // 2)
+        root.update()
+        self.assertIsNotNone(app.loupe_win)
+        self.assertTrue(app.loupe_win.winfo_viewable())
+        self.assertIsNotNone(app.loupe_img)
+        # The magnified square fills the whole loupe window.
+        self.assertEqual(app.loupe_canvas.bbox("all"),
+                         (0, 0, b.LOUPE_SIZE, b.LOUPE_SIZE))
+        # The checkbox hides and shows it again.
+        app.loupe_on.set(False)
+        app.toggle_loupe()
+        root.update()
+        self.assertFalse(app.loupe_win.winfo_viewable())
+        app.loupe_on.set(True)
+        app.toggle_loupe()
+        root.update()
+        self.assertTrue(app.loupe_win.winfo_viewable())
+
     def test_styles_and_backups(self):
         app = self.app()
         self.assertEqual(app.style.get(), b.NO_STYLE)

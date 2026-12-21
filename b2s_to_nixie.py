@@ -41,6 +41,11 @@ except ImportError as exc:
 MIN_SIDE = 4
 BATCH_MIN_SCORE = 0.85
 
+# The magnifier window follows the mouse over the preview and shows the
+# artwork around the cursor at LOUPE_ZOOM source pixels per screen pixel.
+LOUPE_SIZE = 200
+LOUPE_ZOOM = 4
+
 # .B2SPro files carry the same DirectB2SData XML as .directb2s files.
 B2S_SUFFIXES = (".directb2s", ".b2spro")
 
@@ -1357,6 +1362,11 @@ def create_app(initial_file: Path | None = None):
             self.detections: list[Detection] = []
             self.detection_index = 0
             self.drag_start: tuple[int, int] | None = None
+            # Magnifier window state (created lazily on first mouse move).
+            self.loupe_on = tk.BooleanVar(value=True)
+            self.loupe_win: tk.Toplevel | None = None
+            self.loupe_canvas: tk.Canvas | None = None
+            self.loupe_img = None
             self.preview_bounds = (0, 0, 1, 1)
             self.pending_redraw = None
             self.preview_img = None
@@ -1433,11 +1443,19 @@ def create_app(initial_file: Path | None = None):
             self.canvas.bind("<B1-Motion>", self.move_drag)
             self.canvas.bind("<ButtonRelease-1>", self.finish_drag)
             self.canvas.bind("<Configure>", self.schedule_redraw)
+            # The magnifier follows the mouse so the cursor position can be
+            # aligned exactly while dragging or nudging.
+            self.canvas.bind("<Motion>", self.update_loupe)
             # Bind to the full app so keyboard nudge also works after using
             # Auto-detect. Never steal arrow keys from text fields or combos.
             for key in ("Left", "Right", "Up", "Down"):
                 for modifier in ("", "Shift-", "Control-", "Control-Shift-"):
                     self.root.bind(f"<{modifier}{key}>", self.nudge_from_key)
+            # + / - (main row and numpad) grow or shrink the selection.
+            # The unmodified pattern matches every state; the handler
+            # checks the Shift bit itself for the 10 px step.
+            for key in ("plus", "minus", "KP_Add", "KP_Subtract"):
+                self.root.bind(f"<Key-{key}>", self.resize_from_key)
 
             # Side controls scroll instead of vanishing below the window. The
             # Generate action itself stays outside this scroller in the footer.
@@ -1479,7 +1497,9 @@ def create_app(initial_file: Path | None = None):
             coords.columnconfigure(3, weight=1)
             ttk.Button(side, text="Apply typed rectangle", command=self.apply_rect).pack(fill="x", pady=(3, 6))
             ttk.Checkbutton(side, text="Lock drag selection to 4:1", variable=self.lock_ratio).pack(anchor="w")
-            ttk.Label(side, text="Arrows move • Ctrl + arrows resize\nAdd Shift for 10 px instead of 1 px.",
+            ttk.Checkbutton(side, text="Show magnifier (4×)", variable=self.loupe_on,
+                            command=self.toggle_loupe).pack(anchor="w")
+            ttk.Label(side, text="Arrows move • + / − resize\nCtrl + arrows resize one edge\nAdd Shift for 10 px instead of 1 px.",
                       foreground="#135f45", justify="left", wraplength=side_width-50).pack(anchor="w", pady=(6, 0))
             ttk.Label(side, text="Nixie DMD style").pack(anchor="w", pady=(12,2))
             ttk.Combobox(side, textvariable=self.style, state="readonly", values=STYLE_OPTIONS).pack(fill="x")
@@ -1719,6 +1739,83 @@ def create_app(initial_file: Path | None = None):
             self.set_rect(adjusted, "Resizing from the top left." if resize else "Moving in original image pixels.")
             return "break"
 
+        def resize_from_key(self, event):
+            """Grow or shrink the selection with + / - (Shift: 10 px steps)."""
+            if self.current is None or self.rect is None:
+                return
+            # Same exclusion list as the arrow keys: never steal + and -
+            # from text fields or combos.
+            if event.widget.winfo_class() in (
+                "Entry", "TEntry", "Text", "TCombobox", "Spinbox", "TSpinbox",
+                "Scale", "TScale", "Listbox", "Scrollbar", "TScrollbar",
+            ):
+                return
+            if event.keysym in ("plus", "KP_Add"):
+                delta = 1
+            elif event.keysym in ("minus", "KP_Subtract"):
+                delta = -1
+            else:
+                return
+            step = 10 if (event.state & 0x0001) else 1
+            adjusted = resize_rectangle(self.rect, delta * step, delta * step,
+                                        self.current.width, self.current.height)
+            self.set_rect(adjusted, "Growing the selection from the top left." if delta > 0
+                          else "Shrinking the selection toward the top left.")
+            return "break"
+
+        def toggle_loupe(self):
+            """Show or hide the magnifier window (checkbox command)."""
+            if self.loupe_on.get():
+                self.ensure_loupe().deiconify()
+            elif self.loupe_win is not None:
+                self.loupe_win.withdraw()
+
+        def ensure_loupe(self) -> tk.Toplevel:
+            if self.loupe_win is None:
+                self.loupe_win = tk.Toplevel(self.root)
+                self.loupe_win.title("Magnifier")
+                self.loupe_win.overrideredirect(True)
+                self.loupe_win.attributes("-topmost", True)
+                self.loupe_win.resizable(False, False)
+                self.loupe_canvas = tk.Canvas(self.loupe_win, width=LOUPE_SIZE,
+                                              height=LOUPE_SIZE, highlightthickness=0,
+                                              background="#222222", cursor="none")
+                self.loupe_canvas.pack(fill="both", expand=True)
+            return self.loupe_win
+
+        def update_loupe(self, event):
+            """Magnify the artwork around the cursor in a small floating window."""
+            if not self.loupe_on.get() or self.current is None:
+                return
+            ox, oy, sw, sh = self.preview_bounds
+            if not (ox <= event.x <= ox + sw and oy <= event.y <= oy + sh):
+                return
+            win = self.ensure_loupe()
+            if not win.winfo_viewable():
+                win.deiconify()
+            px, py = self.clamp_pointer(event)
+            side = max(4, LOUPE_SIZE // LOUPE_ZOOM)
+            left, top = px - side // 2, py - side // 2
+            # PIL fills areas outside the image with black, which usefully
+            # shows the edge of the artwork.
+            crop = self.current.image.crop((left, top, left + side, top + side))
+            crop = crop.resize((LOUPE_SIZE, LOUPE_SIZE), Image.Resampling.NEAREST)
+            self.loupe_img = ImageTk.PhotoImage(crop, master=self.root)
+            self.loupe_canvas.delete("all")
+            self.loupe_canvas.create_image(0, 0, anchor="nw", image=self.loupe_img)
+            center = LOUPE_SIZE // 2
+            self.loupe_canvas.create_line(center - 8, center, center + 8, center,
+                                          fill="#00ff88", width=1)
+            self.loupe_canvas.create_line(center, center - 8, center, center + 8,
+                                          fill="#00ff88", width=1)
+            self.loupe_canvas.create_rectangle(1, 1, LOUPE_SIZE - 2, LOUPE_SIZE - 2,
+                                               outline="#666666")
+            # Keep the window just beside the cursor and on screen.
+            x = min(event.x_root + 24, self.root.winfo_screenwidth() - LOUPE_SIZE - 10)
+            y = min(event.y_root + 24, self.root.winfo_screenheight() - LOUPE_SIZE - 40)
+            win.geometry(f"+{max(0, x)}+{max(0, y)}")
+            win.lift()
+
         def schedule_redraw(self, _event):
             if self.pending_redraw is not None:
                 self.root.after_cancel(self.pending_redraw)
@@ -1794,7 +1891,7 @@ def create_app(initial_file: Path | None = None):
             rect = self.rect_from_pointer(event)
             self.drag_start = None
             if rect:
-                self.set_rect(rect, "Manual selection ready. Use arrows to move or Ctrl + arrows to resize.")
+                self.set_rect(rect, "Manual selection ready. Use arrows to move or + / − to resize.")
             elif self.rect:
                 self.draw_box(self.rect)
             else:
@@ -1809,7 +1906,7 @@ def create_app(initial_file: Path | None = None):
             except Exception as exc:
                 messagebox.showerror("Invalid rectangle", str(exc))
                 return
-            self.set_rect(rect, "Typed rectangle applied. Arrows move 1 px; Shift + arrows move 10 px.")
+            self.set_rect(rect, "Typed rectangle applied. Arrows move 1 px; + / − resize; Shift makes steps 10 px.")
 
         def update_mode(self):
             self.generate_button.configure(
