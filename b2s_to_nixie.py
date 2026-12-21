@@ -33,7 +33,7 @@ from datetime import datetime
 import xml.etree.ElementTree as ET
 
 try:
-    from PIL import Image, ImageChops, ImageFilter, ImageTk
+    from PIL import Image, ImageChops, ImageEnhance, ImageFilter, ImageOps, ImageTk
 except ImportError as exc:
     raise SystemExit("Pillow is required. Install it with: py -3 -m pip install Pillow") from exc
 
@@ -41,8 +41,9 @@ except ImportError as exc:
 MIN_SIDE = 4
 BATCH_MIN_SCORE = 0.85
 
-# The magnifier window follows the mouse over the preview and shows the
-# artwork around the cursor at LOUPE_ZOOM source pixels per screen pixel.
+# The magnifier window is docked in the bottom-right corner of the app
+# window and shows the artwork around the cursor at LOUPE_ZOOM source
+# pixels per screen pixel.
 LOUPE_SIZE = 200
 LOUPE_ZOOM = 4
 
@@ -255,6 +256,21 @@ def resize_rectangle(rect, dw, dh, image_width, image_height):
     x, y, w, h = rect
     return (x, y, max(MIN_SIDE, min(image_width - x, w + dw)),
             max(MIN_SIDE, min(image_height - y, h + dh)))
+
+
+def high_contrast_image(img):
+    """Stretch the tones and boost contrast so opening edges stand out.
+
+    Display only: detection and exports always use the original pixels.
+    Each colour band is enhanced separately — PIL's Contrast uses the mean
+    of the whole image for RGB, which would shift flat colours — and the
+    alpha band, if any, is left untouched.
+    """
+    bands = img.split()
+    enhanced = [band if name == "A" else
+                ImageEnhance.Contrast(ImageOps.autocontrast(band, cutoff=1)).enhance(1.8)
+                for name, band in zip(img.getbands(), bands)]
+    return Image.merge(img.mode, enhanced)
 
 
 @dataclass(frozen=True)
@@ -1363,10 +1379,14 @@ def create_app(initial_file: Path | None = None):
             self.detection_index = 0
             self.drag_start: tuple[int, int] | None = None
             # Magnifier window state (created lazily on first mouse move).
+            # The window is docked in the bottom-right corner of the app;
+            # loupe_focus holds the source pixel it magnifies.
             self.loupe_on = tk.BooleanVar(value=True)
             self.loupe_win: tk.Toplevel | None = None
             self.loupe_canvas: tk.Canvas | None = None
             self.loupe_img = None
+            self.loupe_focus: tuple[int, int] | None = None
+            self.high_contrast = tk.BooleanVar(value=False)
             self.preview_bounds = (0, 0, 1, 1)
             self.pending_redraw = None
             self.preview_img = None
@@ -1420,6 +1440,7 @@ def create_app(initial_file: Path | None = None):
             # so saving itself no longer needs confirmation or result requesters.
             log_frame = ttk.Frame(self.root, padding=(10, 2, 10, 0))
             log_frame.pack(side="bottom", fill="x")
+            self.log_frame = log_frame
             self.log_list = tk.Listbox(log_frame, height=3, borderwidth=1,
                                        relief="sunken", activestyle="none")
             self.log_list.pack(fill="x")
@@ -1443,8 +1464,8 @@ def create_app(initial_file: Path | None = None):
             self.canvas.bind("<B1-Motion>", self.move_drag)
             self.canvas.bind("<ButtonRelease-1>", self.finish_drag)
             self.canvas.bind("<Configure>", self.schedule_redraw)
-            # The magnifier follows the mouse so the cursor position can be
-            # aligned exactly while dragging or nudging.
+            # The magnifier content follows the mouse so the cursor position
+            # can be aligned exactly while dragging or nudging.
             self.canvas.bind("<Motion>", self.update_loupe)
             # Bind to the full app so keyboard nudge also works after using
             # Auto-detect. Never steal arrow keys from text fields or combos.
@@ -1456,6 +1477,12 @@ def create_app(initial_file: Path | None = None):
             # checks the Shift bit itself for the 10 px step.
             for key in ("plus", "minus", "KP_Add", "KP_Subtract"):
                 self.root.bind(f"<Key-{key}>", self.resize_from_key)
+            # The magnifier is docked in the bottom-right corner of the
+            # window, above the bottom bar: re-dock it when the window
+            # moves or resizes, and hide it while the app is minimised.
+            self.root.bind("<Configure>", self.schedule_loupe_position)
+            self.root.bind("<Map>", self.show_loupe)
+            self.root.bind("<Unmap>", self.hide_loupe)
 
             # Side controls scroll instead of vanishing below the window. The
             # Generate action itself stays outside this scroller in the footer.
@@ -1499,6 +1526,8 @@ def create_app(initial_file: Path | None = None):
             ttk.Checkbutton(side, text="Lock drag selection to 4:1", variable=self.lock_ratio).pack(anchor="w")
             ttk.Checkbutton(side, text="Show magnifier (4×)", variable=self.loupe_on,
                             command=self.toggle_loupe).pack(anchor="w")
+            ttk.Checkbutton(side, text="High contrast preview", variable=self.high_contrast,
+                            command=self.toggle_contrast).pack(anchor="w")
             ttk.Label(side, text="Arrows move • + / − resize\nCtrl + arrows resize one edge\nAdd Shift for 10 px instead of 1 px.",
                       foreground="#135f45", justify="left", wraplength=side_width-50).pack(anchor="w", pady=(6, 0))
             ttk.Label(side, text="Nixie DMD style").pack(anchor="w", pady=(12,2))
@@ -1764,11 +1793,41 @@ def create_app(initial_file: Path | None = None):
             return "break"
 
         def toggle_loupe(self):
-            """Show or hide the magnifier window (checkbox command)."""
+            """Show or hide the docked magnifier window (checkbox command)."""
             if self.loupe_on.get():
-                self.ensure_loupe().deiconify()
-            elif self.loupe_win is not None:
+                win = self.ensure_loupe()
+                win.deiconify()
+                self.position_loupe()
+            else:
+                self.hide_loupe()
+
+        def toggle_contrast(self):
+            """Re-render preview and loupe with the new contrast setting."""
+            self.redraw()
+            if self.loupe_win is not None and self.loupe_win.winfo_viewable():
+                self.render_loupe()
+
+        def schedule_loupe_position(self, _event):
+            if self.loupe_win is not None:
+                self.root.after_idle(self.position_loupe)
+
+        def show_loupe(self, _event=None):
+            """Re-dock the loupe when the main window is restored."""
+            if self.loupe_win is not None and self.loupe_on.get():
+                self.loupe_win.deiconify()
+                self.position_loupe()
+
+        def hide_loupe(self, _event=None):
+            if self.loupe_win is not None:
                 self.loupe_win.withdraw()
+
+        def position_loupe(self):
+            """Dock the loupe in the bottom-right corner, above the bottom bar."""
+            if self.loupe_win is None:
+                return
+            x = self.root.winfo_rootx() + self.root.winfo_width() - LOUPE_SIZE - 8
+            y = self.root.winfo_rooty() + self.log_frame.winfo_y() - LOUPE_SIZE - 8
+            self.loupe_win.geometry(f"+{max(0, x)}+{max(0, y)}")
 
         def ensure_loupe(self) -> tk.Toplevel:
             if self.loupe_win is None:
@@ -1784,21 +1843,30 @@ def create_app(initial_file: Path | None = None):
             return self.loupe_win
 
         def update_loupe(self, event):
-            """Magnify the artwork around the cursor in a small floating window."""
+            """Magnify the artwork around the cursor in the docked window."""
             if not self.loupe_on.get() or self.current is None:
                 return
             ox, oy, sw, sh = self.preview_bounds
             if not (ox <= event.x <= ox + sw and oy <= event.y <= oy + sh):
                 return
+            self.loupe_focus = self.clamp_pointer(event)
             win = self.ensure_loupe()
             if not win.winfo_viewable():
                 win.deiconify()
-            px, py = self.clamp_pointer(event)
+                self.position_loupe()
+            self.render_loupe()
+
+        def render_loupe(self):
+            if self.loupe_focus is None or self.current is None:
+                return
+            px, py = self.loupe_focus
             side = max(4, LOUPE_SIZE // LOUPE_ZOOM)
             left, top = px - side // 2, py - side // 2
             # PIL fills areas outside the image with black, which usefully
             # shows the edge of the artwork.
             crop = self.current.image.crop((left, top, left + side, top + side))
+            if self.high_contrast.get():
+                crop = high_contrast_image(crop)
             crop = crop.resize((LOUPE_SIZE, LOUPE_SIZE), Image.Resampling.NEAREST)
             self.loupe_img = ImageTk.PhotoImage(crop, master=self.root)
             self.loupe_canvas.delete("all")
@@ -1810,11 +1878,6 @@ def create_app(initial_file: Path | None = None):
                                           fill="#00ff88", width=1)
             self.loupe_canvas.create_rectangle(1, 1, LOUPE_SIZE - 2, LOUPE_SIZE - 2,
                                                outline="#666666")
-            # Keep the window just beside the cursor and on screen.
-            x = min(event.x_root + 24, self.root.winfo_screenwidth() - LOUPE_SIZE - 10)
-            y = min(event.y_root + 24, self.root.winfo_screenheight() - LOUPE_SIZE - 40)
-            win.geometry(f"+{max(0, x)}+{max(0, y)}")
-            win.lift()
 
         def schedule_redraw(self, _event):
             if self.pending_redraw is not None:
@@ -1832,6 +1895,8 @@ def create_app(initial_file: Path | None = None):
             ox, oy = (cw - sw) // 2, (ch - sh) // 2
             self.preview_bounds = (ox, oy, sw, sh)
             thumb = img.resize((sw, sh), Image.Resampling.LANCZOS)
+            if self.high_contrast.get():
+                thumb = high_contrast_image(thumb)
             self.preview_img = ImageTk.PhotoImage(thumb, master=self.root)
             self.canvas.delete("all")
             self.canvas.create_image(ox, oy, anchor="nw", image=self.preview_img, tags="art")

@@ -133,6 +133,22 @@ class Builder(unittest.TestCase):
         self.assertEqual(b.resize_rectangle(rect, 100, 100, 100, 100), (10, 20, 90, 80))
         self.assertEqual(b.nudge_rectangle(rect, -100, 100, 100, 100), (0, 60, 40, 40))
 
+    def test_high_contrast_image(self):
+        img = Image.new("L", (64, 64))
+        img.putdata([100 + (x + y) % 50 for y in range(64) for x in range(64)])
+        out = b.high_contrast_image(img)
+        self.assertEqual(out.mode, "L")
+        # The narrow 100..149 range is stretched over the full scale.
+        self.assertEqual(out.getextrema(), (0, 255))
+        # A uniform image is left alone, in every band.
+        flat = Image.new("RGB", (8, 8), (200, 100, 50))
+        self.assertEqual(b.high_contrast_image(flat).getextrema(),
+                         ((200, 200), (100, 100), (50, 50)))
+        # An alpha band is passed through unchanged.
+        rgba = Image.new("RGBA", (8, 8), (200, 100, 50, 128))
+        self.assertEqual(b.high_contrast_image(rgba).getextrema(),
+                         ((200, 200), (100, 100), (50, 50), (128, 128)))
+
     def test_cli(self):
         args = [sys.executable, "-B", b.__file__, str(self.source), "--rect", "10", "15", "320", "80",
                 "--source", "ctrl://PinMAME/display?id=1", "--dots", "64", "16", "--image", "BackglassImage"]
@@ -488,7 +504,8 @@ class Builder(unittest.TestCase):
         self.check_box(app, (10, 10, 4, 4))
         self.press(app, "plus", widget=app.canvas)
         self.check_box(app, (10, 10, 5, 5))
-        # The magnifier window appears under the mouse and follows it.
+        # The magnifier window is docked in the bottom-right corner of the
+        # window, above the bottom bar, and does not follow the mouse.
         self.assertIsNone(app.loupe_win)
         ox, oy, sw, sh = app.preview_bounds
         app.canvas.event_generate("<Motion>", x=ox + sw // 2, y=oy + sh // 2)
@@ -499,6 +516,25 @@ class Builder(unittest.TestCase):
         # The magnified square fills the whole loupe window.
         self.assertEqual(app.loupe_canvas.bbox("all"),
                          (0, 0, b.LOUPE_SIZE, b.LOUPE_SIZE))
+
+        def loupe_xy():
+            _, x, y = app.loupe_win.geometry().split("+")
+            return int(x), int(y)
+
+        def docked_xy():
+            return (max(0, root.winfo_rootx() + root.winfo_width() - b.LOUPE_SIZE - 8),
+                    max(0, root.winfo_rooty() + app.log_frame.winfo_y() - b.LOUPE_SIZE - 8))
+
+        self.assertEqual(loupe_xy(), docked_xy())
+        # Moving the mouse magnifies another spot but keeps the window docked.
+        app.canvas.event_generate("<Motion>", x=ox + 20, y=oy + 20)
+        root.update()
+        self.assertEqual(loupe_xy(), docked_xy())
+        # Moving or resizing the app re-docks the window.
+        for size in ("880x540+120+90", "930x580"):
+            root.geometry(size)
+            root.update()
+            self.assertEqual(loupe_xy(), docked_xy())
         # The checkbox hides and shows it again.
         app.loupe_on.set(False)
         app.toggle_loupe()
@@ -508,6 +544,14 @@ class Builder(unittest.TestCase):
         app.toggle_loupe()
         root.update()
         self.assertTrue(app.loupe_win.winfo_viewable())
+        self.assertEqual(loupe_xy(), docked_xy())
+        # High contrast re-renders the preview and the loupe.
+        plain_preview, plain_loupe = app.preview_img, app.loupe_img
+        app.high_contrast.set(True)
+        app.toggle_contrast()
+        root.update()
+        self.assertIsNot(app.preview_img, plain_preview)
+        self.assertIsNot(app.loupe_img, plain_loupe)
 
     def test_styles_and_backups(self):
         app = self.app()
