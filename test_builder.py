@@ -133,21 +133,18 @@ class Builder(unittest.TestCase):
         self.assertEqual(b.resize_rectangle(rect, 100, 100, 100, 100), (10, 20, 90, 80))
         self.assertEqual(b.nudge_rectangle(rect, -100, 100, 100, 100), (0, 60, 40, 40))
 
-    def test_high_contrast_image(self):
-        img = Image.new("L", (64, 64))
-        img.putdata([100 + (x + y) % 50 for y in range(64) for x in range(64)])
-        out = b.high_contrast_image(img)
-        self.assertEqual(out.mode, "L")
-        # The narrow 100..149 range is stretched over the full scale.
-        self.assertEqual(out.getextrema(), (0, 255))
-        # A uniform image is left alone, in every band.
-        flat = Image.new("RGB", (8, 8), (200, 100, 50))
-        self.assertEqual(b.high_contrast_image(flat).getextrema(),
-                         ((200, 200), (100, 100), (50, 50)))
+    def test_dark_boost_image(self):
+        # Near-identical dark tones must come out as completely
+        # different colours.
+        img = Image.new("RGB", (2, 1))
+        img.putdata([(5, 5, 5), (8, 8, 8)])
+        boosted = b.dark_boost_image(img)
+        first, second = boosted.getpixel((0, 0)), boosted.getpixel((1, 0))
+        self.assertGreater(max(abs(x - y) for x, y in zip(first, second)), 60)
         # An alpha band is passed through unchanged.
-        rgba = Image.new("RGBA", (8, 8), (200, 100, 50, 128))
-        self.assertEqual(b.high_contrast_image(rgba).getextrema(),
-                         ((200, 200), (100, 100), (50, 50), (128, 128)))
+        rgba = Image.new("RGBA", (4, 4), (5, 5, 5, 128))
+        self.assertEqual(b.dark_boost_image(rgba).getchannel("A").getextrema(),
+                         (128, 128))
 
     def test_cli(self):
         args = [sys.executable, "-B", b.__file__, str(self.source), "--rect", "10", "15", "320", "80",
@@ -559,10 +556,10 @@ class Builder(unittest.TestCase):
         root.update()
         self.assertTrue(app.loupe_win.winfo_viewable())
         self.assertEqual(loupe_xy(), docked_xy())
-        # High contrast re-renders the preview and the loupe.
+        # The weird-colour mode re-renders the preview and the loupe.
         plain_preview, plain_loupe = app.preview_img, app.loupe_img
-        app.high_contrast.set(True)
-        app.toggle_contrast()
+        app.dark_boost.set(True)
+        app.toggle_dark_boost()
         root.update()
         self.assertIsNot(app.preview_img, plain_preview)
         self.assertIsNot(app.loupe_img, plain_loupe)

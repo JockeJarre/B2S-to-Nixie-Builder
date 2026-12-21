@@ -33,7 +33,7 @@ from datetime import datetime
 import xml.etree.ElementTree as ET
 
 try:
-    from PIL import Image, ImageChops, ImageEnhance, ImageFilter, ImageOps, ImageTk
+    from PIL import Image, ImageChops, ImageFilter, ImageTk
 except ImportError as exc:
     raise SystemExit("Pillow is required. Install it with: py -3 -m pip install Pillow") from exc
 
@@ -258,19 +258,27 @@ def resize_rectangle(rect, dw, dh, image_width, image_height):
             max(MIN_SIDE, min(image_height - y, h + dh)))
 
 
-def high_contrast_image(img):
-    """Stretch the tones and boost contrast so opening edges stand out.
+def dark_boost_image(img):
+    """False-colour near-identical dark tones so they stand out wildly.
 
-    Display only: detection and exports always use the original pixels.
-    Each colour band is enhanced separately — PIL's Contrast uses the mean
-    of the whole image for RGB, which would shift flat colours — and the
-    alpha band, if any, is left untouched.
+    Luminance is stretched hard in the dark zone and painted as a fully
+    saturated hue that jumps across the colour wheel: every one-level
+    luminance step becomes a completely different colour, so a black DMD
+    opening separates from dark art that all looks alike. Display only -
+    detection and exports always use the original pixels.
     """
-    bands = img.split()
-    enhanced = [band if name == "A" else
-                ImageEnhance.Contrast(ImageOps.autocontrast(band, cutoff=1)).enhance(1.8)
-                for name, band in zip(img.getbands(), bands)]
-    return Image.merge(img.mode, enhanced)
+    lum = img.convert("L")
+    # 0..48 covers the whole 0..255 scale, so tiny dark-tone differences
+    # become big hue jumps; brighter tones stay compressed.
+    lum = lum.point([min(255, i * 255 // 48) for i in range(256)])
+    # 199 is coprime with 256, so neighbouring luminance steps land on
+    # completely different hues instead of drifting through a rainbow.
+    hue = lum.point([(i * 199) % 256 for i in range(256)])
+    blank = Image.new("L", lum.size, 255)
+    out = Image.merge("HSV", (hue, blank, blank)).convert("RGB")
+    if "A" in img.getbands():
+        out.putalpha(img.getchannel("A"))
+    return out
 
 
 @dataclass(frozen=True)
@@ -1386,7 +1394,7 @@ def create_app(initial_file: Path | None = None):
             self.loupe_canvas: tk.Canvas | None = None
             self.loupe_img = None
             self.loupe_focus: tuple[int, int] | None = None
-            self.high_contrast = tk.BooleanVar(value=False)
+            self.dark_boost = tk.BooleanVar(value=False)
             self.preview_bounds = (0, 0, 1, 1)
             self.pending_redraw = None
             self.preview_img = None
@@ -1530,8 +1538,8 @@ def create_app(initial_file: Path | None = None):
             ttk.Checkbutton(side, text="Lock drag selection to 4:1", variable=self.lock_ratio).pack(anchor="w")
             ttk.Checkbutton(side, text="Show magnifier (4×)", variable=self.loupe_on,
                             command=self.toggle_loupe).pack(anchor="w")
-            ttk.Checkbutton(side, text="High contrast preview", variable=self.high_contrast,
-                            command=self.toggle_contrast).pack(anchor="w")
+            ttk.Checkbutton(side, text="Weird colors (dark boost)", variable=self.dark_boost,
+                            command=self.toggle_dark_boost).pack(anchor="w")
             ttk.Label(side, text="Arrows move • + / − resize\nShift + / − width only\nCtrl + / − height only\nCtrl + arrows resize one edge",
                       foreground="#135f45", justify="left", wraplength=side_width-50).pack(anchor="w", pady=(6, 0))
             ttk.Label(side, text="Nixie DMD style").pack(anchor="w", pady=(12,2))
@@ -1821,8 +1829,8 @@ def create_app(initial_file: Path | None = None):
             else:
                 self.hide_loupe()
 
-        def toggle_contrast(self):
-            """Re-render preview and loupe with the new contrast setting."""
+        def toggle_dark_boost(self):
+            """Re-render preview and loupe with the new dark-boost setting."""
             self.redraw()
             if self.loupe_win is not None and self.loupe_win.winfo_viewable():
                 self.render_loupe()
@@ -1885,8 +1893,8 @@ def create_app(initial_file: Path | None = None):
             # PIL fills areas outside the image with black, which usefully
             # shows the edge of the artwork.
             crop = self.current.image.crop((left, top, left + side, top + side))
-            if self.high_contrast.get():
-                crop = high_contrast_image(crop)
+            if self.dark_boost.get():
+                crop = dark_boost_image(crop)
             crop = crop.resize((LOUPE_SIZE, LOUPE_SIZE), Image.Resampling.NEAREST)
             self.loupe_img = ImageTk.PhotoImage(crop, master=self.root)
             self.loupe_canvas.delete("all")
@@ -1915,8 +1923,8 @@ def create_app(initial_file: Path | None = None):
             ox, oy = (cw - sw) // 2, (ch - sh) // 2
             self.preview_bounds = (ox, oy, sw, sh)
             thumb = img.resize((sw, sh), Image.Resampling.LANCZOS)
-            if self.high_contrast.get():
-                thumb = high_contrast_image(thumb)
+            if self.dark_boost.get():
+                thumb = dark_boost_image(thumb)
             self.preview_img = ImageTk.PhotoImage(thumb, master=self.root)
             self.canvas.delete("all")
             self.canvas.create_image(ox, oy, anchor="nw", image=self.preview_img, tags="art")

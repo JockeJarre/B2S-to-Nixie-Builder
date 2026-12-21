@@ -54,7 +54,7 @@ Resizing keeps the top-left corner fixed. The drag lock does not constrain the k
 
 A magnifier window is docked in the bottom-right corner of the app window and shows the artwork around the cursor at 4× magnification, so edges can be aligned pixel by pixel while drawing or nudging. The **Show magnifier** checkbox in the sidebar turns it off.
 
-The **High contrast preview** checkbox stretches the tones and boosts the contrast of the preview and the magnifier, so dark opening edges stand out while positioning. It changes the view only — the saved rectangles and the exported PNG always use the original pixels.
+The **Weird colors (dark boost)** checkbox false-colours the preview and the magnifier: the dark tones are stretched and painted as a saturated colour wheel, so near-identical dark colours become completely different colours and the DMD opening stands out against art where everything looks alike. It changes the view only — the saved rectangles and the exported PNG always use the original pixels.
 
 ![Keyboard-adjusted rectangle inside the border at X 182, Y 596, width 1556 and height 389](images/adjustment.png)
 
