@@ -79,7 +79,8 @@ Select **Save into B2S file** in the bottom bar to write the DMD overlay into th
 - Only the `<Displays>` section is rewritten. Every other byte — including the embedded base64 artwork — stays untouched, and the file’s original encoding (UTF-8 or UTF-16) is preserved.
 - With **Make backup** on (the default), a SHA-256-verified backup such as `Table.directb2s.bak-20261221-153000-123456` is created before the file is replaced. To undo, set the backup aside and copy it back under its original name. With **Make backup** off the file is replaced directly — keep your own copies if you need them.
 - The rectangle is stored in the selected image’s pixels and scaled to the target view’s artwork dimensions when they differ. DMD-family images target `ScoreView`; `BackglassImage` targets `Backglass`.
-- If the file already defines a `<DMD>` overlay, the editor loads its rectangle, style, dots and source as the starting point. Auto-detect still works.
+- DMD art and backglass art can carry overlays at the same time: the editor remembers the position of every image you placed, and saving writes one `<DMD>` record per positioned image (ScoreView on the DMD art, Backglass on the backglass art). The plugin renders each record on its own view. Switching images in the source menu restores that image’s position instead of clearing it.
+- If the file already defines `<DMD>` overlays, the editor loads every rectangle, plus style, dots and source from the first record, as the starting point. Auto-detect still works.
 - In batch mode, the same output choice applies. Files whose `<Displays>` section already carries entries are **Skipped** with a reason; every other write gets the same verified backup.
 
 Note that the B2S-Pro plugin itself refuses to write into `.B2SPro` files. This builder can save into both `.directb2s` and `.B2SPro` files.

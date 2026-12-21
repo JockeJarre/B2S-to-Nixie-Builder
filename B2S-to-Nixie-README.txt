@@ -111,6 +111,10 @@ it starts.
 - If the file already defines a DMD overlay, the editor loads its
   rectangle, style, dots and source as the starting point. Auto-detect
   still works.
+- DMD art and backglass art can carry overlays at the same time. The
+  editor remembers the position of every image you placed, switching
+  images restores it, and saving writes one DMD record per positioned
+  image (ScoreView on DMD art, Backglass on backglass art).
 - The B2S-Pro plugin itself refuses to write into .B2SPro files. This
   builder saves into both .directb2s and .B2SPro files.
 

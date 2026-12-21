@@ -520,6 +520,36 @@ _DMD_CHILD_RE = re.compile(
 _DMD_ATTR_RE = re.compile(r"""([A-Za-z_][\w.-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')""")
 
 
+def _displays_body(text: str) -> str | None:
+    """The inner text of <Displays>, or None when the element is missing/empty."""
+    match = _DISPLAYS_RE.search(text)
+    if match is None:
+        return None
+    section = match.group(0)
+    body = section[section.index(">") + 1:section.rindex("</Displays>")]
+    return body if body.strip() else None
+
+
+def read_dmd_children(text: str) -> list[dict]:
+    """Attribute dicts of every <DMD> child of <Displays>, in document order.
+
+    The plugin keeps all of them: each view renders only the records whose
+    Target matches, so a ScoreView and a Backglass overlay coexist. Keys are
+    lower-cased.
+    """
+    body = _displays_body(text)
+    if body is None:
+        return []
+    children = []
+    for dmd in _DMD_CHILD_RE.finditer(body):
+        attrs = {}
+        for found in _DMD_ATTR_RE.finditer(dmd.group(0)):
+            name, double, single = found.group(1), found.group(2), found.group(3)
+            attrs[name.lower()] = double if double is not None else single
+        children.append(attrs)
+    return children
+
+
 def read_existing_displays(text: str):
     """Inspect a B2S document's <Displays> section.
 
@@ -528,21 +558,10 @@ def read_existing_displays(text: str):
     meaning somebody already configured overlays in this file. The attribute
     dict is None unless a first <DMD> child exists; its keys are lower-cased.
     """
-    match = _DISPLAYS_RE.search(text)
-    if match is None:
+    if _displays_body(text) is None:
         return False, None
-    section = match.group(0)
-    body = section[section.index(">") + 1:section.rindex("</Displays>")]
-    if not body.strip():
-        return False, None
-    dmd = _DMD_CHILD_RE.search(body)
-    if dmd is None:
-        return True, None
-    attrs = {}
-    for found in _DMD_ATTR_RE.finditer(dmd.group(0)):
-        name, double, single = found.group(1), found.group(2), found.group(3)
-        attrs[name.lower()] = double if double is not None else single
-    return True, attrs
+    children = read_dmd_children(text)
+    return True, (children[0] if children else None)
 
 
 def read_b2s_text(path: Path):
@@ -560,26 +579,29 @@ def read_b2s_text(path: Path):
         raise ValueError("Only UTF-8 B2S files can be edited in place.") from exc
 
 
-def rewrite_displays(text: str, element: str) -> str:
+def rewrite_displays(text: str, elements: list[str]) -> str:
     """Replace only the <DMD> children of <Displays>; every other byte is preserved.
 
     Mirrors the plugin's WriteDisplays: previously authored <DMD> children are
-    dropped, children of other display kinds are kept, and a missing
-    <Displays> element is appended at the end of the root.
+    dropped, children of other display kinds are kept, the given elements are
+    written in order (a ScoreView and a Backglass record coexist), and a
+    missing <Displays> element is appended at the end of the root.
     """
+    if not elements:
+        raise ValueError("No DMD overlay to write")
     newline = "\r\n" if "\r\n" in text else "\n"
+    written = newline + "        " + (newline + "        ").join(elements)
     match = _DISPLAYS_RE.search(text)
     if match:
         section = match.group(0)
         open_end = section.index(">") + 1
         close = section.rindex("</Displays>")
         body = _DMD_CHILD_RE.sub("", section[open_end:close])
-        section = (section[:open_end] + newline + "        " + element
-                   + body + "</Displays>")
+        section = section[:open_end] + written + body + "</Displays>"
         return text[:match.start()] + section + text[match.end():]
     empty = _DISPLAYS_EMPTY_RE.search(text)
     if empty:
-        section = (f"<Displays{empty.group(1)}>{newline}        {element}"
+        section = (f"<Displays{empty.group(1)}>{written}"
                    f"{newline}    </Displays>")
         return text[:empty.start()] + section + text[empty.end():]
     try:
@@ -589,37 +611,46 @@ def rewrite_displays(text: str, element: str) -> str:
     head = text[:close].rstrip()
     trailing = text[:close][len(head):]
     indent = trailing[trailing.rfind("\n") + 1:] if "\n" in trailing else ""
-    block = (f"{newline}{indent}<Displays>{newline}{indent}  {element}"
-             f"{newline}{indent}</Displays>")
+    block = (f"{newline}{indent}<Displays>{newline}{indent}  "
+             + (newline + indent + "  ").join(elements)
+             + f"{newline}{indent}</Displays>")
     return head + block + newline + text[close:]
 
 
-def save_into_b2s(source: Path, picture: PictureCandidate,
-                  rect: tuple[int, int, int, int], target: str,
-                  view_dims: tuple[int, int] | None, style: str,
+def save_into_b2s(source: Path, overlays, style: str,
                   source_uri: str, dots: tuple[int, int],
                   backup: bool = True) -> Path | None:
-    """Write the DMD overlay into the B2S file itself and return its backup path.
+    """Write the DMD overlays into the B2S file itself and return its backup path.
 
-    The rectangle is given in the selected image's pixels and mapped onto the
-    target view's artwork. Only the <Displays>/<DMD> section changes; the rest
-    of the file (including the embedded base64 images) is preserved byte for
-    byte. With backup enabled (the default) the original is backed up and
-    verified before the new content is installed atomically.
+    overlays is a list of (picture, rect, view_dims) tuples — one per DMD
+    position. Each rectangle is given in the picture's pixels and mapped onto
+    the target view's artwork (view_dims, or the picture itself when None);
+    the Target is derived from the picture, so a DMD-family picture yields a
+    ScoreView record and a backglass picture a Backglass one. The plugin
+    renders each record on its own view, so both can coexist. Only the
+    <Displays>/<DMD> section changes; the rest of the file (including the
+    embedded base64 images) is preserved byte for byte. With backup enabled
+    (the default) the original is backed up and verified before the new
+    content is installed atomically.
     """
     if not is_b2s_file(source):
         raise ValueError("Only .directb2s and .B2SPro files can be edited in place.")
     if source.is_symlink():
         raise ValueError(f"Refusing linked B2S file {source.name}")
+    if not overlays:
+        raise ValueError("No DMD position selected")
     state = output_state(source)
     if state is None:
         raise FileNotFoundError(str(source))
     text, codec, bom = read_b2s_text(source)
-    view_w, view_h = view_dims or (picture.width, picture.height)
-    scaled = scale_rect(rect, picture.width, picture.height, view_w, view_h)
-    validate_rect(scaled, view_w, view_h)
-    element = overlay_dmd_element(target, scaled, style, source_uri, dots)
-    updated = rewrite_displays(text, element)
+    elements = []
+    for picture, rect, view_dims in overlays:
+        view_w, view_h = view_dims or (picture.width, picture.height)
+        scaled = scale_rect(rect, picture.width, picture.height, view_w, view_h)
+        validate_rect(scaled, view_w, view_h)
+        elements.append(overlay_dmd_element(overlay_target(picture.element_name),
+                                            scaled, style, source_uri, dots))
+    updated = rewrite_displays(text, elements)
     probe = re.sub(r"\A\s*<\?xml[^>]*\?>", "", updated, count=1)
     try:
         ET.fromstring(probe)
@@ -956,10 +987,9 @@ def generate_batch(rows, allow_replace, style, source_uri, dots, cancel, progres
                                        reason="Source, outputs or layout changed. Scan again."))
                 continue
             if in_file:
-                target = overlay_target(pic.element_name)
-                backup = save_into_b2s(row.source, pic, row.best.rect, target,
-                                       overlay_view_dims([pic], target), style,
-                                       source_uri, dots)
+                # Batch detects DMD-family art only, so one ScoreView record.
+                backup = save_into_b2s(row.source, [(pic, row.best.rect, None)],
+                                       style, source_uri, dots)
                 results.append(replace(row, status="Saved",
                                        reason=f"Overlay written · Backup {backup.name}"))
                 continue
@@ -1293,7 +1323,12 @@ def create_app(initial_file: Path | None = None):
             self.source: Path | None = None
             self.pictures: list[PictureCandidate] = []
             self.current: PictureCandidate | None = None
+            self.current_index = -1
             self.rect: tuple[int, int, int, int] | None = None
+            # DMD position per embedded image (index -> rect in that image's
+            # pixels), so positioning DMD art and backglass art side by side
+            # never removes the other one.
+            self.rects_by_image: dict[int, tuple[int, int, int, int]] = {}
             self.detections: list[Detection] = []
             self.detection_index = 0
             self.drag_start: tuple[int, int] | None = None
@@ -1483,6 +1518,9 @@ def create_app(initial_file: Path | None = None):
                 return
             self.source = source
             self.pictures = pics
+            self.current = None
+            self.current_index = -1
+            self.rect = None
             self.file_label.configure(text=str(source))
             descriptions = [pic.description for pic in pics]
             self.source_menu["values"] = [
@@ -1494,36 +1532,48 @@ def create_app(initial_file: Path | None = None):
             self.png_name.set(suggest_png_name(source))
             # A file that already configures overlays starts from those values
             # instead of a fresh auto-detection. Auto-detect stays one click away.
-            saved = None
+            self.rects_by_image.clear()
+            saved = []
             try:
                 text, _, _ = read_b2s_text(source)
-                _, saved = read_existing_displays(text)
+                saved = read_dmd_children(text)
             except (ValueError, OSError):
-                saved = None
+                saved = []
             if saved:
-                self.apply_saved_overlay(saved)
+                self.apply_saved_overlays(saved)
             else:
                 self.select_image()
             return True
 
-        def apply_saved_overlay(self, attrs: dict):
-            """Prefill the editor from the first <DMD> this file already defines."""
+        def apply_saved_overlays(self, records: list[dict]):
+            """Prefill from every <DMD> the file already defines.
+
+            Each record's rectangle lands on the image its Target renders on
+            (ScoreView on DMD art, Backglass on backglass art), so both can be
+            restored at once. Style, dots and source are shared settings and
+            come from the first record.
+            """
+            for record in records:
+                target = record.get("target", "")
+                if target not in ("ScoreView", "Backglass"):
+                    continue
+                index = overlay_image_index(self.pictures, target)
+                if index is None:
+                    continue
+                try:
+                    rect = tuple(int(record[key]) for key in ("x", "y", "w", "h"))
+                    validate_rect(rect, self.pictures[index].width, self.pictures[index].height)
+                except (KeyError, ValueError):
+                    continue
+                self.rects_by_image[index] = rect
+            attrs = records[0]
             target = attrs.get("target", "")
-            if target not in ("ScoreView", "Backglass"):
-                target = ""
-            index = overlay_image_index(self.pictures, target) if target else None
+            index = overlay_image_index(self.pictures, target) if target in ("ScoreView", "Backglass") else None
             if index is not None:
                 self.source_menu.current(index)
             self.select_image(autodetect=False)
-            try:
-                rect = tuple(int(attrs[key]) for key in ("x", "y", "w", "h"))
-                view = overlay_view_dims(self.pictures, target) if target else None
-                if view and (self.current.width, self.current.height) != view:
-                    rect = scale_rect(rect, *view, self.current.width, self.current.height)
-                self.set_rect(rect, "Loaded the overlay this file already defines. "
-                                    "Auto-detect and drawing still work.")
-            except (KeyError, ValueError):
-                # The saved rectangle is unusable: propose a fresh detection and
+            if not self.rects_by_image:
+                # No saved rectangle is usable: propose a fresh detection and
                 # tell the user why their saved values did not appear.
                 self.auto_detect()
                 if self.detections:
@@ -1532,6 +1582,12 @@ def create_app(initial_file: Path | None = None):
                     self.status.set("This file defines an overlay, but its rectangle could not "
                                     "be read. Draw the opening or enter X/Y/W/H manually.")
                 return
+            if self.rect is None:
+                self.status.set("Loaded the saved overlay(s), but this image has no stored "
+                                "position. Auto-detect or draw one, then save again.")
+                return
+            self.status.set("Loaded the overlay(s) this file already defines. "
+                            "Auto-detect and drawing still work.")
             # No Style attribute (or an unknown one) means the plugin's
             # automatic style: show "(none)" like the default.
             style = attrs.get("style", "")
@@ -1548,7 +1604,13 @@ def create_app(initial_file: Path | None = None):
             idx = self.source_menu.current()
             if idx < 0:
                 return
+            if self.current is not None and self.rect is not None:
+                # Remember this image's position before switching, so that
+                # positioning DMD art and backglass art side by side never
+                # removes the other one.
+                self.rects_by_image[self.current_index] = self.rect
             self.current = self.pictures[idx]
+            self.current_index = idx
             self.drag_start = None
             self.rect = None
             self.detections = []
@@ -1557,6 +1619,10 @@ def create_app(initial_file: Path | None = None):
             for var in (self.x, self.y, self.w, self.h):
                 var.set("")
             self.redraw()
+            saved = self.rects_by_image.get(idx)
+            if saved is not None:
+                self.set_rect(saved, f"Restored the position saved for {self.current.description}.")
+                return
             # Automatically propose a location on every image selection, but
             # never generate or save until the user explicitly chooses to.
             # A saved overlay in the file suppresses this once at load time.
@@ -1738,17 +1804,31 @@ def create_app(initial_file: Path | None = None):
             in_file = self.output_mode.get() == "b2s"
             backup = None
             try:
-                rect = parse_rectangle_fields((self.x.get(), self.y.get(), self.w.get(), self.h.get()),
-                                               self.current.width, self.current.height)
                 dots = (int(self.dots_x.get()),int(self.dots_y.get()))
                 source_uri = validate_source(self.dmd_source.get())
                 if in_file:
-                    target = overlay_target(self.current.element_name)
-                    backup = save_into_b2s(self.source, self.current, rect, target,
-                                           overlay_view_dims(self.pictures, target),
-                                           self.style.get(), source_uri, dots,
-                                           backup=self.backup.get())
+                    # One <DMD> record per positioned image: DMD-family art
+                    # becomes a ScoreView record, backglass art a Backglass
+                    # one, and the plugin renders each on its own view. The
+                    # currently shown image's fields win; every other image's
+                    # remembered position is kept.
+                    positions = dict(self.rects_by_image)
+                    if all(var.get().strip() for var in (self.x, self.y, self.w, self.h)):
+                        positions[self.current_index] = parse_rectangle_fields(
+                            (self.x.get(), self.y.get(), self.w.get(), self.h.get()),
+                            self.current.width, self.current.height)
+                    overlays = []
+                    for index, pic_rect in sorted(positions.items()):
+                        pic = self.pictures[index]
+                        target = overlay_target(pic.element_name)
+                        overlays.append((pic, pic_rect, overlay_view_dims(self.pictures, target)))
+                    self.rects_by_image = positions
+                    rect = positions.get(self.current_index)
+                    backup = save_into_b2s(self.source, overlays, self.style.get(),
+                                           source_uri, dots, backup=self.backup.get())
                 else:
+                    rect = parse_rectangle_fields((self.x.get(), self.y.get(), self.w.get(), self.h.get()),
+                                                   self.current.width, self.current.height)
                     nix_name = self.nix_name.get().strip()
                     png_name = self.png_name.get().strip()
                     validate_filename(png_name, ".png")
@@ -1776,8 +1856,9 @@ def create_app(initial_file: Path | None = None):
                 self.log_message("Error: " + str(exc))
                 self.status.set("Save failed. See the log above.")
                 return
-            self.rect=rect
-            self.draw_box(rect)
+            self.rect = rect
+            if rect is not None:
+                self.draw_box(rect)
             notify(True)
             if in_file:
                 self.log_message(f"Saved the DMD overlay into {self.source.name}.")

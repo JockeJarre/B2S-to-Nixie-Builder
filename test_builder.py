@@ -226,6 +226,54 @@ class Builder(unittest.TestCase):
         self.check_box(app, (100, 70, 600, 150))
         self.assertIn("The saved rectangle was unusable.", app.status.get())
 
+    def test_saved_overlay_prefill_both_targets(self):
+        # A file with a ScoreView and a Backglass record restores both at once.
+        self.write_displays('<DMD Target="ScoreView" X="100" Y="70" W="600" H="150" Dots="64,16"/>'
+                            '<DMD Target="Backglass" X="200" Y="300" W="800" H="200" Dots="128,32"/>')
+        app = self.app()
+        app.root.update()
+        self.assertEqual(app.rects_by_image[0], (100, 70, 600, 150))
+        self.assertEqual(app.rects_by_image[1], (200, 300, 800, 200))
+        self.check_box(app, (100, 70, 600, 150))
+        app.source_menu.current(1)
+        app.select_image(autodetect=False)
+        app.root.update()
+        self.check_box(app, (200, 300, 800, 200))
+        # Shared settings come from the first record.
+        self.assertEqual((app.dots_x.get(), app.dots_y.get()), ("64", "16"))
+
+    def test_two_positions_survive_image_switch(self):
+        # Positioning DMD art and backglass art must not remove each other,
+        # and an in-file save writes both <DMD> records.
+        self.source_written = True
+        app = self.app()
+        app.output_mode.set("b2s")
+        app.update_mode()
+        app.set_rect((100, 70, 600, 150), "DMD opening placed.")
+        app.source_menu.current(1)
+        app.select_image()
+        app.root.update()
+        # The plain white backglass art offers no detection; place it by hand.
+        self.assertIsNone(app.rect)
+        app.set_rect((200, 300, 800, 200), "Backglass opening placed.")
+        # Switching back restores the DMD position instead of clearing it.
+        app.source_menu.current(0)
+        app.select_image()
+        app.root.update()
+        self.check_box(app, (100, 70, 600, 150))
+        app.generate_button.invoke()
+        app.root.update()
+        text = self.source.read_text()
+        self.assertEqual(text.count("<Displays"), 1)
+        self.assertEqual(text.count("<DMD "), 2)
+        self.assertIn('<DMD Target="ScoreView" X="100" Y="70" W="600" H="150" '
+                      'Dots="128,32"/>', text)
+        self.assertIn('<DMD Target="Backglass" X="200" Y="300" W="800" H="200" '
+                      'Dots="128,32"/>', text)
+        self.assertEqual(app.rects_by_image[0], (100, 70, 600, 150))
+        self.assertEqual(app.rects_by_image[1], (200, 300, 800, 200))
+        self.assertIn("Saved the DMD overlay into", self.log_text(app))
+
     def test_gui_save_into_b2s(self):
         app = self.app()
         self.source_written = True

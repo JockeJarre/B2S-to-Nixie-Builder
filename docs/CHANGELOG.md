@@ -9,6 +9,7 @@
 - Replaced the numeric PinMAME display ID with a **Display source** pulldown. It offers the standard controller URIs (default, VPMU, Serum, PinMAME, FlexDMD, segment), accepts custom `ctrl://` URIs, and defaults to `(omit)` so the plugins bind the automatic display.
 - Changed the default DMD style to **(none)**: saved B2S records carry no `Style` attribute and Nixie layouts no active `Style:` line, so the plugins apply their own automatic style. All six supported styles remain selectable.
 - The editor loads an existing `<DMD>` overlay — rectangle, style, dots and source — as its starting point; auto-detect still works.
+- The editor can now position DMD art and backglass art at the same time: every image remembers its own rectangle, switching images restores it instead of clearing it, and saving into the file writes one `<DMD>` record per positioned image (ScoreView on DMD art, Backglass on backglass art). Files that already carry several records are restored on load.
 - Added an audible completion chime for batch runs and editor exports/saves.
 - The editor no longer shows confirmation or result dialogs when saving. A log strip above the bottom bar records every outcome, and a new **Make backup** checkbox (on by default) decides whether existing outputs are backed up before replacement. With it off, existing outputs are never replaced.
 

@@ -250,7 +250,7 @@ class BatchTests(unittest.TestCase):
         pic = b.picture_candidates(self.source)[0]
         rect, view = (10, 10, 320, 80), (800, 450)
         original = fingerprint(self.source)
-        backup = b.save_into_b2s(self.source, pic, rect, "ScoreView", view, "Red LED", b.OMIT_SOURCE, (64, 16))
+        backup = b.save_into_b2s(self.source, [(pic, rect, view)], "Red LED", b.OMIT_SOURCE, (64, 16))
         self.assertEqual(fingerprint(backup), original)
         first = self.source.read_bytes()
         text = first.decode()
@@ -258,7 +258,7 @@ class BatchTests(unittest.TestCase):
                       'Style="Red LED" Dots="64,16"/>', text)
         self.assertEqual(text.count("<Displays"), 1)
         # A second save replaces the first <DMD> child and keeps one <Displays>.
-        backup2 = b.save_into_b2s(self.source, pic, (20, 20, 100, 40), "ScoreView", view,
+        backup2 = b.save_into_b2s(self.source, [(pic, (20, 20, 100, 40), view)],
                                   "Green LED", "ctrl://PinMAME/display?id=5", (128, 32))
         self.assertEqual(fingerprint(backup2), hashlib.sha256(first).hexdigest())
         text = self.source.read_text()
@@ -276,8 +276,33 @@ class BatchTests(unittest.TestCase):
         row = b.inspect_batch(latin)[0]
         self.assertEqual(row.status, "Ready", row.reason)
         with self.assertRaisesRegex(ValueError, "Only UTF-8"):
-            b.save_into_b2s(latin, b.picture_candidates(latin)[0], rect, "ScoreView", view,
+            b.save_into_b2s(latin, [(b.picture_candidates(latin)[0], rect, view)],
                             "Red LED", b.OMIT_SOURCE, (64, 16))
+
+    def test_save_both_targets(self):
+        # DMD art and backglass art can carry overlays at the same time: the
+        # plugin renders each <DMD> record on its own view.
+        dual = fixture(self.base, "Dual", ("DMDImage", "BackglassImage"))
+        dmd_pic, back_pic = b.picture_candidates(dual)
+        original = fingerprint(dual)
+        backup = b.save_into_b2s(
+            dual, [(dmd_pic, (10, 10, 320, 80), None),
+                   (back_pic, (50, 60, 400, 100), None)],
+            "Red LED", b.OMIT_SOURCE, (64, 16))
+        self.assertEqual(fingerprint(backup), original)
+        text = dual.read_text()
+        self.assertEqual(text.count("<Displays"), 1)
+        self.assertEqual(text.count("<DMD "), 2)
+        self.assertIn('<DMD Target="ScoreView" X="10" Y="10" W="320" H="80" '
+                      'Style="Red LED" Dots="64,16"/>', text)
+        self.assertIn('<DMD Target="Backglass" X="50" Y="60" W="400" H="100" '
+                      'Style="Red LED" Dots="64,16"/>', text)
+        self.assertLess(text.index('Target="ScoreView"'), text.index('Target="Backglass"'))
+        ET.fromstring(dual.read_text())
+        # A save without any overlay is refused instead of wiping <Displays>.
+        with self.assertRaisesRegex(ValueError, "No DMD position"):
+            b.save_into_b2s(dual, [], "Red LED", b.OMIT_SOURCE, (64, 16))
+        self.assertEqual(dual.read_text(), text)
 
     def test_save_into_b2s_encodings(self):
         pic = b.picture_candidates(self.source)[0]
@@ -285,13 +310,13 @@ class BatchTests(unittest.TestCase):
         # CRLF documents keep their line endings in the appended section.
         crlf = self.base / "Crlf.B2SPro"
         crlf.write_bytes(self.source.read_bytes().replace(b"</Images>", b"</Images>\r\n"))
-        b.save_into_b2s(crlf, pic, rect, "ScoreView", view, "Red LED", b.OMIT_SOURCE, (64, 16))
+        b.save_into_b2s(crlf, [(pic, rect, view)], "Red LED", b.OMIT_SOURCE, (64, 16))
         self.assertIn(b"\r\n<Displays>", crlf.read_bytes())
         # UTF-8 BOM documents keep their BOM.
         bom = self.base / "Bom.directb2s"
         original = codecs.BOM_UTF8 + self.source.read_bytes()
         bom.write_bytes(original)
-        backup = b.save_into_b2s(bom, pic, rect, "ScoreView", view, "Red LED", b.OMIT_SOURCE, (64, 16))
+        backup = b.save_into_b2s(bom, [(pic, rect, view)], "Red LED", b.OMIT_SOURCE, (64, 16))
         self.assertEqual(backup.read_bytes(), original)
         saved = bom.read_bytes()
         self.assertTrue(saved.startswith(codecs.BOM_UTF8))
@@ -303,7 +328,7 @@ class BatchTests(unittest.TestCase):
         except OSError:
             self.skipTest("Symlinks unavailable")
         with self.assertRaisesRegex(ValueError, "linked"):
-            b.save_into_b2s(link, pic, rect, "ScoreView", view, "Red LED", b.OMIT_SOURCE, (64, 16))
+            b.save_into_b2s(link, [(pic, rect, view)], "Red LED", b.OMIT_SOURCE, (64, 16))
 
     def test_authored_displays_are_skipped(self):
         # Empty <Displays/> sections are not authored overlays.
@@ -333,7 +358,7 @@ class BatchTests(unittest.TestCase):
         # rewrite_displays keeps children of other display kinds.
         updated = b.rewrite_displays(
             '<DirectB2SData><Displays><Other/><DMD Target="Backglass" X="0" Y="0" W="9" H="9"/>'
-            '</Displays></DirectB2SData>', "<DMD Target=\"ScoreView\"/>")
+            '</Displays></DirectB2SData>', ['<DMD Target="ScoreView"/>'])
         self.assertIn("<Other/>", updated)
         self.assertEqual(updated.count("<DMD "), 1)
         self.assertIn('Target="ScoreView"', updated)

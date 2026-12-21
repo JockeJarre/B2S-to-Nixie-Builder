@@ -80,7 +80,7 @@ Check the shared display settings — style, display source and dot dimensions �
 
 If either output already exists, batch mode skips the pair by default. In the editor, the **Make backup** checkbox in the bottom bar (on by default) decides what happens: with it on, existing outputs are replaced after timestamped backups; with it off, they are never replaced and the log strip above the bar explains why. Saving itself no longer shows confirmation or result dialogs — every outcome is recorded in the log strip, and a chime plays. A backup creates a timestamped copy verified with SHA-256. To undo it, set aside the generated pair and restore each backup under its original name. [Recovery steps](docs/USER_GUIDE.md#restore-previous-files)
 
-**Save into B2S file** deliberately changes the original. The builder rewrites only the `<Displays>` section — every other byte, including the embedded base64 artwork, stays untouched — and with **Make backup** on installs a SHA-256-verified `.bak-` copy before replacing the file. The editor loads an existing overlay as its starting point; batch skips files whose `<Displays>` section already carries entries.
+**Save into B2S file** deliberately changes the original. The builder rewrites only the `<Displays>` section — every other byte, including the embedded base64 artwork, stays untouched — and with **Make backup** on installs a SHA-256-verified `.bak-` copy before replacing the file. DMD art and backglass art can carry overlays at the same time: the editor remembers each image’s position and writes one `<DMD>` record per positioned image. The editor loads existing overlays as its starting point; batch skips files whose `<Displays>` section already carries entries.
 
 ## If something looks wrong
 
