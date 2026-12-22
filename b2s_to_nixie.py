@@ -53,9 +53,9 @@ DMD_ASPECT_TOLERANCE = 0.28
 DMD_ASPECT_BAND = (DMD_ASPECT_CENTER * (1 - DMD_ASPECT_TOLERANCE),
                    DMD_ASPECT_CENTER * (1 + DMD_ASPECT_TOLERANCE))
 
-# The magnifier window is docked in the bottom-right corner of the app
-# window and shows the artwork around the cursor at LOUPE_ZOOM source
-# pixels per screen pixel.
+# The magnifier is fixed at the bottom of the right settings panel and
+# shows the artwork around the cursor (or the dragged selection corner)
+# at LOUPE_ZOOM source pixels per screen pixel.
 LOUPE_SIZE = 200
 LOUPE_ZOOM = 4
 
@@ -1677,12 +1677,8 @@ def create_app(initial_file: Path | None = None):
             self.detections: list[Detection] = []
             self.detection_index = 0
             self.drag_start: tuple[int, int] | None = None
-            # Magnifier window state (created lazily on first mouse move).
-            # The window is docked in the bottom-right corner of the app;
-            # loupe_focus holds the source pixel it magnifies.
-            self.loupe_on = tk.BooleanVar(value=True)
-            self.loupe_win: tk.Toplevel | None = None
-            self.loupe_canvas: tk.Canvas | None = None
+            # Magnifier state: the canvas sits fixed at the bottom of the
+            # right panel; loupe_focus holds the source pixel it magnifies.
             self.loupe_img = None
             self.loupe_focus: tuple[int, int] | None = None
             self.dark_boost = tk.BooleanVar(value=False)
@@ -1744,7 +1740,6 @@ def create_app(initial_file: Path | None = None):
             # so saving itself no longer needs confirmation or result requesters.
             log_frame = ttk.Frame(self.root, padding=(10, 2, 10, 0))
             log_frame.pack(side="bottom", fill="x")
-            self.log_frame = log_frame
             self.log_list = tk.Listbox(log_frame, height=3, borderwidth=1,
                                        relief="sunken", activestyle="none")
             self.log_list.pack(fill="x")
@@ -1769,8 +1764,12 @@ def create_app(initial_file: Path | None = None):
             self.canvas.bind("<ButtonRelease-1>", self.finish_drag)
             self.canvas.bind("<Configure>", self.schedule_redraw)
             # The magnifier content follows the mouse so the cursor position
-            # can be aligned exactly while dragging or nudging.
+            # can be aligned exactly while dragging or nudging. Tk stops
+            # reporting <Motion> while a button is held and uses <Bn-Motion>
+            # instead, so the loupe also follows every button state.
             self.canvas.bind("<Motion>", self.update_loupe)
+            for sequence in ("<B1-Motion>", "<B2-Motion>", "<B3-Motion>"):
+                self.canvas.bind(sequence, self.update_loupe, add="+")
             # Bind to the full app so keyboard nudge also works after using
             # Auto-detect. Never steal arrow keys from text fields or combos.
             for key in ("Left", "Right", "Up", "Down"):
@@ -1785,15 +1784,15 @@ def create_app(initial_file: Path | None = None):
             for key in ("plus", "minus", "equal", "underscore",
                         "KP_Add", "KP_Subtract"):
                 self.root.bind(f"<Key-{key}>", self.resize_from_key)
-            # The magnifier is docked in the bottom-right corner of the
-            # window, above the bottom bar: re-dock it when the window
-            # moves or resizes, and hide it while the app is minimised.
-            self.root.bind("<Configure>", self.schedule_loupe_position)
-            self.root.bind("<Map>", self.show_loupe)
-            self.root.bind("<Unmap>", self.hide_loupe)
 
             # Side controls scroll instead of vanishing below the window. The
             # Generate action itself stays outside this scroller in the footer.
+            # The magnifier is fixed at the bottom of this panel and stays
+            # visible while the mouse moves over the artwork.
+            self.loupe_canvas = tk.Canvas(side_holder, width=LOUPE_SIZE,
+                                          height=LOUPE_SIZE, highlightthickness=0,
+                                          background="#222222")
+            self.loupe_canvas.pack(side="bottom", anchor="center", pady=(4, 2))
             side_scroll = ttk.Scrollbar(side_holder, orient="vertical")
             side_scroll.pack(side="right", fill="y")
             self.side_canvas = tk.Canvas(side_holder, highlightthickness=0,
@@ -1852,8 +1851,6 @@ def create_app(initial_file: Path | None = None):
             self.lock_check = ttk.Checkbutton(side, text="Lock drag selection to 4:1",
                                               variable=self.lock_ratio)
             self.lock_check.pack(anchor="w")
-            ttk.Checkbutton(side, text="Show magnifier (4×)", variable=self.loupe_on,
-                            command=self.toggle_loupe).pack(anchor="w")
             ttk.Checkbutton(side, text="Weird colors (dark boost)", variable=self.dark_boost,
                             command=self.toggle_dark_boost).pack(anchor="w")
             ttk.Label(side, text="Arrows move • + / − resize\nShift + / − width only\nCtrl + / − height only\nCtrl + arrows resize one edge",
@@ -2264,68 +2261,32 @@ def create_app(initial_file: Path | None = None):
                           f"{what} by 1 px from the top left.")
             return "break"
 
-        def toggle_loupe(self):
-            """Show or hide the docked magnifier window (checkbox command)."""
-            if self.loupe_on.get():
-                win = self.ensure_loupe()
-                win.deiconify()
-                self.position_loupe()
-            else:
-                self.hide_loupe()
-
         def toggle_dark_boost(self):
             """Re-render preview and loupe with the new dark-boost setting."""
             self.redraw()
-            if self.loupe_win is not None and self.loupe_win.winfo_viewable():
-                self.render_loupe()
-
-        def schedule_loupe_position(self, _event):
-            if self.loupe_win is not None:
-                self.root.after_idle(self.position_loupe)
-
-        def show_loupe(self, _event=None):
-            """Re-dock the loupe when the main window is restored."""
-            if self.loupe_win is not None and self.loupe_on.get():
-                self.loupe_win.deiconify()
-                self.position_loupe()
-
-        def hide_loupe(self, _event=None):
-            if self.loupe_win is not None:
-                self.loupe_win.withdraw()
-
-        def position_loupe(self):
-            """Dock the loupe in the bottom-right corner, above the bottom bar."""
-            if self.loupe_win is None:
-                return
-            x = self.root.winfo_rootx() + self.root.winfo_width() - LOUPE_SIZE - 8
-            y = self.root.winfo_rooty() + self.log_frame.winfo_y() - LOUPE_SIZE - 8
-            self.loupe_win.geometry(f"+{max(0, x)}+{max(0, y)}")
-
-        def ensure_loupe(self) -> tk.Toplevel:
-            if self.loupe_win is None:
-                self.loupe_win = tk.Toplevel(self.root)
-                self.loupe_win.title("Magnifier")
-                self.loupe_win.overrideredirect(True)
-                self.loupe_win.attributes("-topmost", True)
-                self.loupe_win.resizable(False, False)
-                self.loupe_canvas = tk.Canvas(self.loupe_win, width=LOUPE_SIZE,
-                                              height=LOUPE_SIZE, highlightthickness=0,
-                                              background="#222222", cursor="none")
-                self.loupe_canvas.pack(fill="both", expand=True)
-            return self.loupe_win
+            self.render_loupe()
 
         def update_loupe(self, event):
-            """Magnify the artwork around the cursor in the docked window."""
-            if not self.loupe_on.get() or self.current is None:
+            """Magnify the artwork around the cursor, or the dragged corner."""
+            if self.current is None:
                 return
+            if self.drag_start is not None:
+                # While the selection is being dragged the loupe follows the
+                # moving (second) corner of the rectangle, not the raw
+                # cursor: with the 4:1 lock the corner snaps away from the
+                # pointer, and that corner is what gets aligned.
+                rect = self.rect_from_pointer(event)
+                if rect:
+                    x, y, w, h = rect
+                    x0, y0 = self.drag_start
+                    self.loupe_focus = (x + w if x0 <= x else x,
+                                        y + h if y0 <= y else y)
+                    self.render_loupe()
+                    return
             ox, oy, sw, sh = self.preview_bounds
             if not (ox <= event.x <= ox + sw and oy <= event.y <= oy + sh):
                 return
             self.loupe_focus = self.clamp_pointer(event)
-            win = self.ensure_loupe()
-            if not win.winfo_viewable():
-                win.deiconify()
-                self.position_loupe()
             self.render_loupe()
 
         def render_loupe(self):

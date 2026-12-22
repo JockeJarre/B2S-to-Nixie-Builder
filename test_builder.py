@@ -574,47 +574,53 @@ class Builder(unittest.TestCase):
         self.check_box(app, (10, 10, 4, 4))
         self.press(app, "plus", widget=app.canvas)
         self.check_box(app, (10, 10, 5, 5))
-        # The magnifier window is docked in the bottom-right corner of the
-        # window, above the bottom bar, and does not follow the mouse.
-        self.assertIsNone(app.loupe_win)
+        # The magnifier is fixed at the bottom of the right panel and is
+        # always visible; it magnifies the artwork under the cursor.
+        self.assertTrue(app.loupe_canvas.winfo_viewable())
+        self.assertIsNone(app.loupe_img)
         ox, oy, sw, sh = app.preview_bounds
         app.canvas.event_generate("<Motion>", x=ox + sw // 2, y=oy + sh // 2)
         root.update()
-        self.assertIsNotNone(app.loupe_win)
-        self.assertTrue(app.loupe_win.winfo_viewable())
         self.assertIsNotNone(app.loupe_img)
-        # The magnified square fills the whole loupe window.
+        # The magnified square fills the whole loupe canvas.
         self.assertEqual(app.loupe_canvas.bbox("all"),
                          (0, 0, b.LOUPE_SIZE, b.LOUPE_SIZE))
-
-        def loupe_xy():
-            _, x, y = app.loupe_win.geometry().split("+")
-            return int(x), int(y)
-
-        def docked_xy():
-            return (max(0, root.winfo_rootx() + root.winfo_width() - b.LOUPE_SIZE - 8),
-                    max(0, root.winfo_rooty() + app.log_frame.winfo_y() - b.LOUPE_SIZE - 8))
-
-        self.assertEqual(loupe_xy(), docked_xy())
-        # Moving the mouse magnifies another spot but keeps the window docked.
+        # Moving the mouse magnifies another spot in the same place.
         app.canvas.event_generate("<Motion>", x=ox + 20, y=oy + 20)
         root.update()
-        self.assertEqual(loupe_xy(), docked_xy())
-        # Moving or resizing the app re-docks the window.
+        self.assertTrue(app.loupe_canvas.winfo_viewable())
+        # Moving or resizing the app keeps it in the panel.
         for size in ("880x540+120+90", "930x580"):
             root.geometry(size)
             root.update()
-            self.assertEqual(loupe_xy(), docked_xy())
-        # The checkbox hides and shows it again.
-        app.loupe_on.set(False)
-        app.toggle_loupe()
+            self.assertTrue(app.loupe_canvas.winfo_viewable())
+        # The resizes above triggered a redraw, so refresh the geometry.
+        ox, oy, sw, sh = app.preview_bounds
+        # While the selection is dragged the loupe follows the moving
+        # (second) corner of the rectangle, not the raw cursor: Tk reports
+        # that motion as <B1-Motion>.
+        app.canvas.event_generate("<ButtonPress-1>", x=ox + 5, y=oy + 5)
+        # Drag about 100x100 source px down-right. The 4:1 lock clamps the
+        # height to a quarter of the width, so the corner must snap away
+        # from the cursor position.
+        width, height = app.current.width, app.current.height
+        drag_x = ox + 5 + round(100 * sw / width)
+        drag_y = oy + 5 + round(100 * sh / height)
+        app.canvas.event_generate("<B1-Motion>", x=drag_x, y=drag_y)
         root.update()
-        self.assertFalse(app.loupe_win.winfo_viewable())
-        app.loupe_on.set(True)
-        app.toggle_loupe()
+        x0, y0 = app.drag_start
+        px = round((drag_x - ox) * width / sw)
+        py = round((drag_y - oy) * height / sh)
+        quarter = min(py - y0, (px - x0) // 4)
+        self.assertEqual(app.loupe_focus, (x0 + 4 * quarter, y0 + quarter))
+        self.assertNotEqual(app.loupe_focus, (px, py))
+        app.canvas.event_generate("<ButtonRelease-1>", x=drag_x, y=drag_y)
+        # With no button held the loupe follows the plain cursor again, and
+        # holding the right (or middle) button keeps it updating too.
+        app.canvas.event_generate("<B3-Motion>", x=ox + 20, y=oy + 20)
         root.update()
-        self.assertTrue(app.loupe_win.winfo_viewable())
-        self.assertEqual(loupe_xy(), docked_xy())
+        self.assertEqual(app.loupe_focus,
+                         (round(20 * width / sw), round(20 * height / sh)))
         # The weird-colour mode re-renders the preview and the loupe.
         plain_preview, plain_loupe = app.preview_img, app.loupe_img
         app.dark_boost.set(True)
