@@ -53,6 +53,12 @@ DMD_ASPECT_TOLERANCE = 0.28
 DMD_ASPECT_BAND = (DMD_ASPECT_CENTER * (1 - DMD_ASPECT_TOLERANCE),
                    DMD_ASPECT_CENTER * (1 + DMD_ASPECT_TOLERANCE))
 
+# Minimum share of the artwork width a candidate must span to be a DMD
+# opening. Measured B2S stamps cluster at 45-55% of the backglass width
+# (5th percentile 0.46, narrowest real stamp 0.35); dark panels narrower
+# than this are light slots, shadow gaps and grill art, not DMDs.
+DMD_MIN_WIDTH_SHARE = 0.25
+
 # The magnifier is fixed at the bottom of the right settings panel and
 # shows the artwork around the cursor (or the dragged selection corner)
 # at LOUPE_ZOOM source pixels per screen pixel.
@@ -311,6 +317,10 @@ class Detection:
     score: float
     density: float
     threshold: int
+    # True when the rectangle came from an overlay the B2S file already
+    # saves (<DMD .../>), not from image detection. Auto-detect proposes
+    # these first so the author's own stamp wins over a lookalike panel.
+    saved: bool = False
 
 
 def _overlap_ratio(first: tuple[int, int, int, int],
@@ -393,6 +403,11 @@ def detect_dmd_openings(image: Image.Image, limit: int = 5) -> list[Detection]:
                 seen.add(box)
                 w, h = right - left, bottom - top
                 if h < min_height or not DMD_ASPECT_BAND[0] <= w / h <= DMD_ASPECT_BAND[1]:
+                    continue
+                # A DMD spans a substantial share of the artwork width; a
+                # narrower dark panel is grill art or a light slot, not a
+                # DMD opening (Star Trek TNG's false 18%-wide candidate).
+                if w < sw * DMD_MIN_WIDTH_SHARE:
                     continue
                 area = w * h / (sw * sh)
                 if not 0.008 <= area <= 0.8:
@@ -1661,15 +1676,27 @@ def create_app(initial_file: Path | None = None):
             # pixels), so positioning DMD art and backglass art side by side
             # never removes the other one.
             self.rects_by_image: dict[int, tuple[int, int, int, int]] = {}
+            # Overlays the file itself saves (<DMD .../>), per image index.
+            # Unlike rects_by_image these never change while the file is
+            # open, so auto-detect can always propose the author's own
+            # stamp as the first candidate.
+            self.saved_rects_by_image: dict[int, tuple[int, int, int, int]] = {}
             # Seg (alphanumeric/segment) display mode: the file's <Scores>
             # reels are the scoring displays. Each reel becomes one
             # SegDisplay visual. The metadata already carries the position,
             # so the editor only marks the reels for confirmation and never
             # lets them be moved or resized. seg_reels entries are
             # normalised dicts with int locx/locy/width/height plus
-            # digits/spacing.
+            # digits/spacing. seg_groups holds the per-artwork
+            # (image_index, target, width, height, parsed, total) tuples
+            # from seg_layout_groups; backglass reels are marked on the
+            # backglass art, DMD reels on the DMD art.
             self.seg_mode = False
             self.seg_reels: list[dict] = []
+            self.seg_groups: list[tuple] = []
+            # (image_index, x, y, w, h, digits) per marked reel, so the
+            # preview shows only the reels belonging to the shown artwork.
+            self.seg_reel_marks: list[tuple] = []
             self.seg_family = tk.StringVar(value="(auto)")
             # Index into self.pictures for each quick-switch button kind;
             # filled by refresh_image_buttons() on every file load.
@@ -1952,6 +1979,7 @@ def create_app(initial_file: Path | None = None):
             # A file that already configures overlays starts from those values
             # instead of a fresh auto-detection. Auto-detect stays one click away.
             self.rects_by_image.clear()
+            self.saved_rects_by_image.clear()
             saved = []
             reels = []
             try:
@@ -2076,6 +2104,7 @@ def create_app(initial_file: Path | None = None):
                 except (KeyError, ValueError):
                     continue
                 self.rects_by_image[index] = rect
+                self.saved_rects_by_image[index] = rect
             attrs = records[0]
             target = attrs.get("target", "")
             index = overlay_image_index(self.pictures, target) if target in ("ScoreView", "Backglass") else None
@@ -2178,6 +2207,12 @@ def create_app(initial_file: Path | None = None):
                 self.next_button.configure(state="disabled")
                 self.status.set(f"Detection failed ({exc}). Draw the opening or enter coordinates.")
                 return
+            # The overlay this file already saves is the author's own answer:
+            # propose it first, ahead of any detected lookalike panel.
+            saved = self.saved_rects_by_image.get(self.current_index)
+            if saved is not None:
+                self.detections = [Detection(rect=saved, score=1.0, density=1.0,
+                                             threshold=0, saved=True)] + list(self.detections)
             self.detection_index = 0
             self.next_button.configure(
                 state="normal" if len(self.detections) > 1 else "disabled")
@@ -2190,6 +2225,10 @@ def create_app(initial_file: Path | None = None):
             if not self.detections:
                 return
             found = self.detections[self.detection_index]
+            if found.saved:
+                self.set_rect(found.rect, f"Candidate {self.detection_index + 1}/{len(self.detections)} "
+                              "is the DMD rectangle this file already saves.")
+                return
             hint = "Check the selected backglass image." if "dmd" not in self.current.element_name.lower() else "Check the edges or redraw."
             self.set_rect(found.rect, f"Candidate {self.detection_index + 1}/{len(self.detections)} "
                           f"({found.density:.0%} dark). {hint}")

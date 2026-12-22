@@ -104,6 +104,19 @@ class Builder(unittest.TestCase):
         draw.line((310, 310, 310, 0), fill="black", width=6)
         self.assertEqual(b.detect_dmd_openings(im)[0].rect, (90, 310, 460, 120))
 
+    def test_detection_minimum_width_share(self):
+        # A dark panel narrower than DMD_MIN_WIDTH_SHARE of the artwork is
+        # grill art or a light slot, never a DMD opening (Star Trek TNG's
+        # 18%-wide false candidate). The same panel widened past the share
+        # is detected.
+        for width, expected in ((100, False), (300, True)):
+            high = round(width / b.DMD_ASPECT_CENTER)
+            im = Image.new("RGB", (640, 360), "white")
+            ImageDraw.Draw(im).rectangle((20, 30, 19 + width, 29 + high),
+                                         fill="black")
+            hits = b.detect_dmd_openings(im)
+            self.assertEqual(bool(hits), expected, f"width {width}")
+
     @unittest.skipUnless(LIVE and LIVE.is_file(), "Optional AC/DC sample unavailable")
     def test_read_only_acdc(self):
         digest = hashlib.sha256(LIVE.read_bytes()).hexdigest()
@@ -233,11 +246,13 @@ class Builder(unittest.TestCase):
         self.assertEqual((app.dots_x.get(), app.dots_y.get()), ("64", "16"))
         self.assertEqual(app.dmd_source.get(), "ctrl://PinMAME/display?id=3")
         self.assertIn("Loaded the overlay", app.status.get())
-        # Auto-detect must still work after a saved load.
+        # Auto-detect must still work after a saved load, and the file's own
+        # saved rectangle is proposed as candidate 1.
         app.auto_detect()
         app.root.update()
         self.check_box(app, (100, 70, 600, 150))
-        self.assertIn("Candidate 1/2", app.status.get())
+        self.assertIn("Candidate 1/3", app.status.get())
+        self.assertIn("already saves", app.status.get())
 
     def test_saved_overlay_bad_rect_falls_back(self):
         self.write_displays('<DMD Target="ScoreView" X="-5" Y="70" W="600" H="150"/>')
