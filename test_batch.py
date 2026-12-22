@@ -428,9 +428,14 @@ class BatchTests(unittest.TestCase):
         root.update()
         self.assertEqual(app.source, uncertain)
         self.assertEqual(len(app.detections), 2)
-        self.assertFalse(batch.window.winfo_viewable())
+        # The row loads into the editor while the batch window stays open;
+        # only the modal grab lifts, so the editor is usable right away.
+        self.assertTrue(batch.window.winfo_viewable())
+        self.assertIsNone(batch.window.grab_current())
         app.batch_button.invoke()
         root.update()
+        # The editor's Batch button makes the window modal again.
+        self.assertEqual(str(batch.window.grab_current()), str(batch.window))
         batch.style.current(3)
         app.dmd_source.set("ctrl://PinMAME/display?id=2")
         with patch.object(messagebox,"askyesno", side_effect=[False, True]) as prompt, \
@@ -722,6 +727,69 @@ class SegBatchTests(unittest.TestCase):
         self.assertIn("- ScoreView", layout)
         self.assertIn("Rect: [100,200,400,80]", layout)
         self.assertIn("Rect: [15,11,444,55]", layout)
+
+    def test_hybrid_file_with_saved_stamp_exports_dmd_visual(self):
+        # Dark Chaos style: score reels plus a saved <DMD> stamp on the DMD
+        # art. Batch picks the stamp up and leads the ScoreView section with
+        # the DMD art as Picture plus the DMD visual.
+        reels = (self.REEL +
+                 '<Score Parent="DMD" Digits="16" Spacing="5" '
+                 'LocX="15" LocY="11" Width="444" Height="55"/>')
+        displays = ('<Displays><DMD Target="ScoreView" X="16" Y="256" '
+                    'W="768" H="100" Dots="128,32"/></Displays>')
+        source = seg_fixture(self.base, "Chaos", reels, displays,
+                             tags=("BackglassImage", "DMDImage"))
+        before = fingerprint(source)
+        row, pic = b.inspect_batch(source)
+        self.assertTrue(row.seg)
+        self.assertEqual(row.status, "Ready", row.reason)
+        self.assertEqual(row.seg_dmd, (16, 256, 768, 100))
+        self.assertIn("DMD stamp", row.detection)
+        # Generation exports the DMD art, not the backglass art.
+        self.assertEqual(pic.element_name, "DMDImage")
+        results = self.generate([row])
+        self.assertEqual(results[0].status, "Generated", results[0].reason)
+        self.assertTrue((source.parent / row.names[0]).is_file())
+        layout = source.with_suffix(".nix").read_text()
+        self.assertIn("- Backglass", layout)
+        scoreview = layout.split("- ScoreView", 1)[1]
+        self.assertIn("- Picture:", scoreview)
+        self.assertIn(f"Image: ./{row.names[0]}", scoreview)
+        self.assertIn("- DMD:", scoreview)
+        self.assertIn("Rect: [16,256,768,100]", scoreview)
+        self.assertIn("Size: [128,32]", scoreview)
+        # The DMD-parented reel follows the DMD visual in the same section.
+        self.assertIn("Rect: [15,11,444,55]", scoreview)
+        self.assertEqual(fingerprint(source), before)
+
+    def test_hybrid_without_usable_stamp_stays_nix_only(self):
+        # A stamp that does not fit the DMD art is ignored: no PNG export,
+        # no DMD visual — just the reel sections.
+        reels = (self.REEL +
+                 '<Score Parent="DMD" Digits="16" Spacing="5" '
+                 'LocX="15" LocY="11" Width="444" Height="55"/>')
+        displays = ('<Displays><DMD Target="ScoreView" X="700" Y="400" '
+                    'W="768" H="100"/></Displays>')
+        source = seg_fixture(self.base, "Chaos2", reels, displays,
+                             tags=("BackglassImage", "DMDImage"))
+        row, _ = b.inspect_batch(source)
+        self.assertEqual(row.status, "Ready", row.reason)
+        self.assertIsNone(row.seg_dmd)
+        self.assertNotIn("DMD stamp", row.detection)
+        results = self.generate([row])
+        self.assertEqual(results[0].status, "Generated", results[0].reason)
+        self.assertFalse((source.parent / row.names[0]).exists())
+        layout = source.with_suffix(".nix").read_text()
+        self.assertNotIn("- Picture:", layout)
+        self.assertNotIn("- DMD:", layout)
+
+    def test_seg_family_combo_overrides_digit_detection(self):
+        # 16-digit reels auto-classify as Williams; the batch combo wins.
+        source = seg_fixture(self.base, "Family", self.REEL)
+        row, _ = b.inspect_batch(source)
+        results = self.generate([row], seg_family="Gottlieb")
+        self.assertEqual(results[0].status, "Generated", results[0].reason)
+        self.assertIn("Type: Gottlieb", source.with_suffix(".nix").read_text())
 
     def test_seg_generation_backs_up_existing_nix(self):
         source = seg_fixture(self.base, "Rerun", self.REEL)

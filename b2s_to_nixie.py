@@ -765,7 +765,7 @@ def seg_layout_groups(reels: list[dict], pictures: list[PictureCandidate]):
     return groups
 
 
-def render_seg_layout(groups, style: str, family: str = "") -> str:
+def render_seg_layout(groups, style: str, family: str = "", dmd=None) -> str:
     """A .nix layout with one section per artwork group.
 
     groups is a list of (target, width, height, reels) — a Backglass section
@@ -775,13 +775,41 @@ def render_seg_layout(groups, style: str, family: str = "") -> str:
     counter runs across the sections in output order. NElements and XPos
     always agree because the plugin silently skips a seg visual whose element
     count differs from the controller's seg source.
+
+    dmd is an optional (png_name, width, height, rect, source_uri, dots)
+    tuple for hybrid files that carry score reels *and* a dot-matrix DMD
+    opening (Dark Chaos): the ScoreView section then leads with the DMD art
+    as Picture and the DMD visual, ahead of the DMD-parented reels. A
+    ScoreView section is synthesized from dmd alone when the groups carry no
+    ScoreView reels. The DMD visual takes the Style line only when style is
+    a DMD style; seg-only styles like Blue VFD leave it to the plugin.
     """
     if style not in SEG_STYLE_OPTIONS:
         raise ValueError(f"Unsupported style selection: {style}")
     if family not in ("",) + SEG_FAMILIES:
         raise ValueError(f"Unsupported display family: {family}")
+    dmd_prefix = None
+    if dmd is not None:
+        png_name, width, height, rect, source_uri, dots = dmd
+        validate_filename(png_name, ".png")
+        validate_rect(rect, width, height)
+        source_uri = validate_source(source_uri)
+        if dots[0] < 1 or dots[1] < 1:
+            raise ValueError("Invalid dot dimensions")
+        x, y, w, h = rect
+        dmd_lines = ["        - DMD:", f"            Rect: [{x},{y},{w},{h}]"]
+        if source_uri != OMIT_SOURCE:
+            dmd_lines.append(f"            Src: {source_uri}")
+        if style in STYLES:
+            dmd_lines.append(f"            Style: {style}")
+        dmd_lines.append(f"            Size: [{dots[0]},{dots[1]}]")
+        dmd_prefix = ["        - Picture:\n"
+                      f"            Rect: [0,0,{width},{height}]\n"
+                      f"            Image: ./{png_name}",
+                      "\n".join(dmd_lines)]
     sections = []
     index = 0
+    seen_scoreview = False
     for target, width, height, reels in groups:
         blocks = []
         for reel in reels:
@@ -811,14 +839,28 @@ def render_seg_layout(groups, style: str, family: str = "") -> str:
                 lines.append(f"            Style: {style}")
             blocks.append("\n".join(lines))
             index += 1
-        if blocks:
-            sections.append(
-                f"- {target}\n"
-                f"    Width: {width}\n"
-                f"    Height: {height}\n"
-                "    Fit: Contain\n\n"
-                "    Visuals:\n"
-                + "\n\n".join(blocks) + "\n")
+        prefix = dmd_prefix if (dmd_prefix is not None and target == "ScoreView") else []
+        if not (blocks or prefix):
+            continue
+        if target == "ScoreView":
+            seen_scoreview = True
+        sections.append(
+            f"- {target}\n"
+            f"    Width: {width}\n"
+            f"    Height: {height}\n"
+            "    Fit: Contain\n\n"
+            "    Visuals:\n"
+            + "\n\n".join(prefix + blocks) + "\n")
+    if dmd_prefix is not None and not seen_scoreview:
+        # Hybrid file whose reels are all backglass-parented: the DMD visual
+        # still gets its own ScoreView section over the exported DMD art.
+        sections.append(
+            "- ScoreView\n"
+            f"    Width: {dmd[1]}\n"
+            f"    Height: {dmd[2]}\n"
+            "    Fit: Contain\n\n"
+            "    Visuals:\n"
+            + "\n\n".join(dmd_prefix) + "\n")
     if not sections:
         raise ValueError("The B2S file carries no usable score reels for a "
                          "segment display layout.")
@@ -1068,37 +1110,76 @@ def save_outputs(picture: PictureCandidate, source: Path,
 
 def save_seg_layout(source: Path, groups, style: str, family: str,
                     nix_filename: str, backup_existing: bool = False, *,
-                    expected_states=None) -> tuple[Path, list[Path]]:
+                    expected_states=None, dmd=None, dmd_picture=None
+                    ) -> tuple[Path, list[Path]]:
     """Write a SegDisplay .nix layout beside the B2S; return (path, backups).
 
     groups is the (target, width, height, reels) list from render_seg_layout:
     a Backglass section, a ScoreView section, or both. Score reels position
     themselves from the file's <Scores> metadata, so unlike the DMD path no
-    PNG artwork is extracted. The same state, backup and atomic-install
-    rules as save_outputs apply.
+    PNG artwork is extracted.
+
+    dmd is render_seg_layout's optional (png_name, width, height, rect,
+    source_uri, dots) tuple for hybrid files; dmd_picture is the embedded
+    DMD artwork whose PNG is then exported beside the layout, and both
+    files are written with the same state, backup and atomic-install rules
+    as save_outputs. expected_states is then the (PNG, .nix) state tuple;
+    without dmd it stays the single .nix state as before.
     """
     validate_filename(nix_filename, ".nix")
-    path = source.parent / nix_filename
-    if source.resolve() == path.resolve():
+    nix_path = source.parent / nix_filename
+    if source.resolve() == nix_path.resolve():
         raise ValueError("Cannot overwrite the original B2S file")
-    layout = render_seg_layout(groups, style, family)
-    state = output_state(path)
-    if expected_states is not None and state != expected_states:
-        raise FileExistsError("Outputs changed since preview. Scan again.")
-    if state is not None and not backup_existing:
-        raise FileExistsError(f"Output already exists: {path}")
-    backups = []
-    if state is not None:
-        backups.append(verified_backup(path,
-                                       datetime.now().strftime("%Y%m%d-%H%M%S-%f")))
-    staged = stage_file(path, layout.encode("utf-8"))
+    layout = render_seg_layout(groups, style, family, dmd=dmd)
+    if dmd is None:
+        paths = (nix_path,)
+        data = (layout.encode("utf-8"),)
+    else:
+        png_name = dmd[0]
+        validate_filename(png_name, ".png")
+        if dmd_picture is None:
+            raise ValueError("Hybrid layout needs the DMD artwork to export")
+        png_path = source.parent / png_name
+        if source.resolve() == png_path.resolve():
+            raise ValueError("Cannot overwrite the original B2S file")
+        with BytesIO() as buffer:
+            dmd_picture.image.save(buffer, format="PNG")
+            data = (buffer.getvalue(), layout.encode("utf-8"))
+        paths = (png_path, nix_path)
+    states = tuple(output_state(p) for p in paths)
+    if expected_states is not None:
+        wanted = ((expected_states,) if dmd is None else tuple(expected_states))
+        if wanted != states:
+            raise FileExistsError("Outputs changed since preview. Scan again.")
+    existing = [p for p, state in zip(paths, states) if state is not None]
+    if existing and not backup_existing:
+        raise FileExistsError("Output already exists: "
+                              + ", ".join(str(p) for p in existing))
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    backups = {p: verified_backup(p, stamp) for p in existing}
+    staged = []
     try:
-        if output_state(path) != state:
+        for path, blob in zip(paths, data):
+            staged.append(stage_file(path, blob))
+        if tuple(output_state(p) for p in paths) != states:
             raise FileExistsError("Outputs changed while saving. Review the files again.")
-        install_file(staged, path, state)
+        install_file(staged[0], paths[0], states[0])
+        if len(paths) > 1:
+            try:
+                install_file(staged[1], paths[1], states[1])
+            except Exception:
+                # Undo only our own PNG if the second install failed.
+                if file_digest(paths[0]) == hashlib.sha256(data[0]).digest():
+                    if paths[0] in backups:
+                        staged.append(stage_file(paths[0], backups[paths[0]].read_bytes()))
+                        os.replace(staged[-1], paths[0])
+                    else:
+                        paths[0].unlink()
+                raise
     finally:
-        staged.unlink(missing_ok=True)
-    return path, backups
+        for tmp in staged:
+            tmp.unlink(missing_ok=True)
+    return nix_path, list(backups.values())
 
 
 @dataclass(frozen=True)
@@ -1119,6 +1200,11 @@ class BatchItem:
     seg: bool = False
     reels: tuple = ()
     seg_groups: tuple = ()
+    # Hybrid seg file: rectangle of the <DMD> stamp the file itself saves,
+    # validated against the DMD artwork. Generation then leads the ScoreView
+    # section with the DMD art as Picture plus the DMD visual, like the
+    # editor does; None when the file carries no usable stamp.
+    seg_dmd: tuple | None = None
 
     @property
     def names(self):
@@ -1134,7 +1220,8 @@ class BatchItem:
     @property
     def detection(self):
         if self.seg:
-            return f"SegDisplay · {len(self.reels)} reel(s)"
+            return (f"SegDisplay · {len(self.reels)} reel(s)"
+                    + (" · DMD stamp" if self.seg_dmd else ""))
         if not self.best:
             return "No opening" if self.artwork != "None" else "—"
         return f"{self.openings} found · {self.best.score:.0%} · " + ", ".join(map(str, self.best.rect))
@@ -1183,9 +1270,28 @@ def inspect_batch(source, tables=None):
                                reason="No embedded artwork to position the score reels on."), None
             parsed = [reel for g in placed for reel in g[4]]
             pic = pics[placed[0][0]]
+            # Hybrid file (Dark Chaos): when the file also saves a <DMD>
+            # stamp on its DMD artwork, the ScoreView section leads with
+            # that DMD art. The stamp's rectangle must fit the DMD art;
+            # generation then exports the DMD art as PNG.
+            dmd_index = overlay_image_index(pics, "ScoreView")
+            saved_dmd = None
+            if dmd_index is not None and text is not None:
+                for record in read_dmd_children(text):
+                    if record.get("target", "") != "ScoreView":
+                        continue
+                    try:
+                        rect = tuple(int(record[key]) for key in ("x", "y", "w", "h"))
+                        validate_rect(rect, pics[dmd_index].width, pics[dmd_index].height)
+                    except (KeyError, ValueError):
+                        continue
+                    saved_dmd = rect
+                    break
             item = replace(item, seg=True, reels=tuple(parsed),
                            seg_groups=tuple(groups), artwork=pic.description,
-                           fingerprint=digest.digest())
+                           fingerprint=digest.digest(), seg_dmd=saved_dmd)
+            if saved_dmd is not None:
+                pic = pics[dmd_index]  # generation exports this art as PNG
             reasons = []
             if len(parsed) != len(reels):
                 reasons.append(f"{len(reels) - len(parsed)} of {len(reels)} reels "
@@ -1306,7 +1412,7 @@ def scan_batch(folders, recursive, cancel, progress):
 
 
 def generate_batch(rows, allow_replace, style, source_uri, dots, cancel, progress,
-                   in_file=False):
+                   in_file=False, seg_family="(auto)"):
     # Snapshot options once. Uncertain or incomplete previews never reach save_outputs.
     results = []
     for index, original in enumerate(rows):
@@ -1335,19 +1441,32 @@ def generate_batch(rows, allow_replace, style, source_uri, dots, cancel, progres
                                        reason="Source, outputs or layout changed. Scan again."))
                 continue
             if row.seg:
-                family = classify_display_family(row.reels)
+                family = classify_display_family(row.reels, seg_family)
                 nix_name = row.names[1]
                 groups = [(target, width, height, list(parsed))
                           for _, target, width, height, parsed, _ in row.seg_groups
                           if parsed]
+                # Hybrid file: the saved <DMD> stamp positions the DMD art
+                # that leads the ScoreView section; pic is that artwork.
+                dmd = None
+                if row.seg_dmd is not None:
+                    dmd = (row.names[0], pic.width, pic.height,
+                           row.seg_dmd, source_uri, dots)
+                expected = None
+                if len(row.states) == 2:
+                    expected = row.states if dmd is not None else row.states[1]
                 nix_path, backups = save_seg_layout(
                     row.source, groups, style, family,
                     nix_name, backup_existing=allow_replace,
-                    expected_states=row.states[1] if len(row.states) == 2 else None)
-                lines = ["Created " + nix_path.name]
+                    expected_states=expected, dmd=dmd,
+                    dmd_picture=pic if dmd is not None else None)
+                lines = (["Created " + row.names[0]] if dmd is not None else [])
+                lines.append("Created " + nix_path.name)
                 lines.extend("Backup " + b.name for b in backups)
+                done = (tuple(output_state(row.source.parent / n) for n in row.names)
+                        if dmd is not None else (row.states[0], output_state(nix_path)))
                 results.append(replace(row, status="Generated", reason=" · ".join(lines),
-                                       states=(row.states[0], output_state(nix_path))))
+                                       states=done))
                 continue
             if in_file:
                 # Batch detects DMD-family art only, so one ScoreView record.
@@ -1601,8 +1720,11 @@ def create_app(initial_file: Path | None = None):
             if row.status == "Ready":
                 self.rows[index] = replace(row, status="Needs Review", reason="Opened for manual editing.")
                 self.refresh()
+            # The batch window stays open — the next row loads the same way
+            # (button, double-click or Return). Only the modal grab lifts,
+            # so the editor is usable right away; the editor's Batch button
+            # makes the window modal again whenever the user wants that.
             self.window.grab_release()
-            self.window.withdraw()
             self.app.root.lift()
             self.app.canvas.focus_set()
 
@@ -1644,7 +1766,8 @@ def create_app(initial_file: Path | None = None):
                 else:
                     prompt += "No existing files will be replaced."
             if messagebox.askyesno("Confirm batch generation", prompt, parent=self.window, default="no"):
-                self.run(partial(generate_batch, in_file=in_file),
+                self.run(partial(generate_batch, in_file=in_file,
+                                 seg_family=self.seg_family.get()),
                          tuple(self.rows), allow, style, source_uri, dots, generating=True)
 
         def run(self, operation, *args, generating=False):
@@ -1742,6 +1865,11 @@ def create_app(initial_file: Path | None = None):
             self.seg_mode = False
             self.seg_reels: list[dict] = []
             self.seg_groups: list[tuple] = []
+            # Hybrid seg file (Dark Chaos): index into self.pictures of the
+            # DMD artwork, or None. When set, the DMD rectangle workflow
+            # (auto-detect, drag, typed coordinates, saved stamp) stays
+            # alive on the DMD view while the file is open in seg mode.
+            self.seg_dmd_index: int | None = None
             # (image_index, x, y, w, h, digits) per marked reel, so the
             # preview shows only the reels belonging to the shown artwork.
             self.seg_reel_marks: list[tuple] = []
@@ -2040,8 +2168,9 @@ def create_app(initial_file: Path | None = None):
                 # Metadata wins: <Score> reels mean the scoring displays are
                 # segment/alphanumeric (SegDisplay), never dot-matrix DMDs —
                 # whether the reels sit on the backglass art or on the DMD
-                # art. Image detection must not run for these files.
-                self.enter_seg_mode(reels)
+                # art. Image detection must not run for these files. A saved
+                # <DMD> stamp still positions the DMD art of a hybrid file.
+                self.enter_seg_mode(reels, saved)
             else:
                 self.exit_seg_mode()
                 if saved:
@@ -2050,7 +2179,7 @@ def create_app(initial_file: Path | None = None):
                     self.select_image()
             return True
 
-        def enter_seg_mode(self, reels: list[dict]):
+        def enter_seg_mode(self, reels: list[dict], saved_records: list[dict]):
             """Switch the editor to the SegDisplay path for this file.
 
             The <Scores> metadata already carries every reel's position on
@@ -2058,7 +2187,10 @@ def create_app(initial_file: Path | None = None):
             reels on the DMD artwork — so the editor only marks the reels
             for confirmation; they are never moved or resized. DMD detection,
             the PNG export and the in-file mode all stand down while a
-            score-reel file is open.
+            score-reel file is open — except on hybrid files (Dark Chaos):
+            a saved <DMD> stamp on the DMD artwork keeps the DMD rectangle
+            workflow alive on that view, so the generated .nix can lead the
+            ScoreView section with the DMD art.
             """
             self.seg_mode = True
             self.detections = []
@@ -2073,6 +2205,38 @@ def create_app(initial_file: Path | None = None):
             self.current = self.pictures[idx]
             self.current_index = idx
             self.source_menu.current(idx)
+            # Hybrid file (Dark Chaos): a saved <DMD> stamp on the DMD
+            # artwork keeps the DMD rectangle workflow alive on that view,
+            # and the stamp is prefilled. Files with DMD art but no usable
+            # stamp (Sword of Fury's grill, RUSH) stay metadata-only, just
+            # like the batch path that only picks up saved stamps.
+            self.seg_dmd_index = None
+            dmd_index = overlay_image_index(self.pictures, "ScoreView")
+            if dmd_index is not None:
+                dmd_pic = self.pictures[dmd_index]
+                for record in saved_records:
+                    if record.get("target", "") != "ScoreView":
+                        continue
+                    try:
+                        rect = tuple(int(record[key]) for key in ("x", "y", "w", "h"))
+                        validate_rect(rect, dmd_pic.width, dmd_pic.height)
+                    except (KeyError, ValueError):
+                        continue
+                    self.seg_dmd_index = dmd_index
+                    self.rects_by_image[dmd_index] = rect
+                    self.saved_rects_by_image[dmd_index] = rect
+                    # The shared settings come from the same record.
+                    style = record.get("style", "")
+                    if style in STYLES:
+                        self.style.set(style)
+                    dots = record.get("dots", "")
+                    if re.fullmatch(r"\s*\d+\s*,\s*\d+\s*", dots):
+                        wide, high = (int(part) for part in dots.split(","))
+                        if wide >= 1 and high >= 1:
+                            self.dots_x.set(str(wide))
+                            self.dots_y.set(str(high))
+                    self.dmd_source.set(record.get("source") or OMIT_SOURCE)
+                    break
             # The rectangle fields and drag selection stand down: the
             # metadata positions are authoritative, nothing is editable.
             self.rect_label.configure(text="Score windows (from B2S metadata)")
@@ -2088,6 +2252,12 @@ def create_app(initial_file: Path | None = None):
             self.output_mode.set("files")
             self.update_mode()
             self.seg_frame.pack(fill="x", pady=(6, 0), after=self.style_combo)
+            if self.seg_dmd_index is not None:
+                # Hybrid file: the DMD rectangle workflow stays alive on the
+                # DMD view, and the PNG export name is editable because the
+                # DMD art is exported as PNG.
+                self.png_entry.configure(state="normal")
+                self.seg_rect_controls(self.current_index == self.seg_dmd_index)
             parsed = [reel for g in placed for reel in g[4]]
             self.seg_reels = parsed
             # Marks per image index: the backglass reels on the backglass
@@ -2107,15 +2277,34 @@ def create_app(initial_file: Path | None = None):
             self.redraw()
             if parsed:
                 dropped = len(reels) - len(parsed)
-                self.status.set(f"Score display detected: {len(parsed)} reel(s) in the "
-                                f"<Scores> metadata"
-                                + (f", {dropped} unusable" if dropped else "")
-                                + ". Positions come from the B2S file and are marked "
-                                  "on the artwork for confirmation; switch between "
-                                  "the embedded images to see every reel.")
+                message = (f"Score display detected: {len(parsed)} reel(s) in the "
+                           f"<Scores> metadata"
+                           + (f", {dropped} unusable" if dropped else "")
+                           + ". Positions come from the B2S file and are marked "
+                             "on the artwork for confirmation; switch between "
+                             "the embedded images to see every reel.")
             else:
-                self.status.set("The file defines score reels, but none fits the "
-                                "embedded artwork. Nothing to position.")
+                message = ("The file defines score reels, but none fits the "
+                           "embedded artwork. Nothing to position.")
+            # Hybrid file whose DMD art is the shown view: restore the saved
+            # stamp's rectangle so it is visible right away.
+            if (self.seg_dmd_index is not None
+                    and self.current_index == self.seg_dmd_index):
+                restored = self.rects_by_image.get(self.seg_dmd_index)
+                if restored is not None:
+                    message += (f" The saved DMD rectangle {restored[0]},{restored[1]} "
+                                f"{restored[2]}x{restored[3]} was restored; auto-detect, "
+                                "drag and coordinates still work on the DMD view.")
+                    self.set_rect(restored, message)
+                    return
+            self.status.set(message)
+
+        def seg_rect_controls(self, active: bool):
+            """Enable the DMD rectangle workflow while a hybrid DMD view is shown."""
+            state = "normal" if active else "disabled"
+            for control in (self.autodetect_button, self.apply_button,
+                            self.lock_check, *self.coord_entries):
+                control.configure(state=state)
 
         def exit_seg_mode(self):
             """Restore the DMD editor UI after a seg file was open."""
@@ -2124,6 +2313,7 @@ def create_app(initial_file: Path | None = None):
             self.seg_mode = False
             self.seg_reels = []
             self.seg_groups = []
+            self.seg_dmd_index = None
             self.seg_reel_marks = []
             self.seg_family.set("(auto)")
             self.seg_frame.pack_forget()
@@ -2236,8 +2426,21 @@ def create_app(initial_file: Path | None = None):
                 var.set("")
             self.redraw()
             if self.seg_mode:
-                # Nothing is selectable in seg mode; redraw already marked
-                # the reels that live on this artwork.
+                # The reel marks follow the shown artwork. On a hybrid
+                # file's DMD view the rectangle workflow stays alive: the
+                # saved or drawn DMD rectangle is restored, and auto-detect
+                # proposes one when the file saves no usable stamp.
+                if (self.seg_dmd_index is not None
+                        and self.current_index == self.seg_dmd_index):
+                    self.seg_rect_controls(True)
+                    saved = self.rects_by_image.get(idx)
+                    if saved is not None:
+                        self.set_rect(saved, f"Restored the position saved for {self.current.description}.")
+                        return
+                    if autodetect:
+                        self.auto_detect()
+                else:
+                    self.seg_rect_controls(False)
                 return
             saved = self.rects_by_image.get(idx)
             if saved is not None:
@@ -2246,8 +2449,8 @@ def create_app(initial_file: Path | None = None):
             # Automatically propose a location on every image selection, but
             # never generate or save until the user explicitly chooses to.
             # A saved overlay in the file suppresses this once at load time.
-            # Seg mode never detects: the reels' metadata positions are the
-            # only marks, on whichever artwork is shown.
+            # Pure seg files never reach this: the reels' metadata positions
+            # are the only marks (the hybrid DMD view returned above).
             if autodetect and not self.seg_mode:
                 self.auto_detect()
 
@@ -2484,9 +2687,12 @@ def create_app(initial_file: Path | None = None):
 
         def start_drag(self, event):
             self.drag_start = None
-            if self.seg_mode:
+            if self.seg_mode and not (
+                    self.seg_dmd_index is not None
+                    and self.current_index == self.seg_dmd_index):
                 # Score windows come from the metadata; nothing is drawn or
-                # moved with the mouse while a seg file is open.
+                # moved with the mouse while a seg file is open. On a
+                # hybrid file's DMD view the rectangle is still draggable.
                 return
             if self.current:
                 self.canvas.focus_set()
@@ -2540,8 +2746,12 @@ def create_app(initial_file: Path | None = None):
 
         def update_mode(self):
             if self.seg_mode:
-                # Seg files only ever produce a .nix layout beside the B2S.
-                self.generate_button.configure(text="Generate .nix")
+                # Seg files only ever produce a .nix layout beside the B2S —
+                # unless the file is hybrid: its DMD art is then exported
+                # as PNG alongside the layout.
+                self.generate_button.configure(
+                    text="Generate PNG + .nix" if self.seg_dmd_index is not None
+                    else "Generate .nix")
                 return
             self.generate_button.configure(
                 text="Save into B2S file" if self.output_mode.get() == "b2s"
@@ -2586,8 +2796,10 @@ def create_app(initial_file: Path | None = None):
                 elif self.seg_mode:
                     # SegDisplay layout: one visual per score reel, exactly
                     # as positioned on its parent art (backglass or DMD).
-                    # No PNG is needed; the plugin renders the reels over
-                    # the table's own art.
+                    # The plugin renders the reels over the table's own art;
+                    # only a hybrid file with a positioned DMD rectangle
+                    # additionally exports the DMD art as PNG and leads the
+                    # ScoreView section with the DMD visual.
                     nix_name = self.nix_name.get().strip()
                     validate_filename(nix_name, ".nix")
                     notice = layout_notice(self.source, nix_name)
@@ -2599,10 +2811,34 @@ def create_app(initial_file: Path | None = None):
                               for _idx, target, width, height, parsed, _total
                               in self.seg_groups
                               if parsed]
+                    dmd = dmd_picture = dmd_rect = None
+                    if self.seg_dmd_index is not None:
+                        positions = dict(self.rects_by_image)
+                        if (self.current_index == self.seg_dmd_index
+                                and all(var.get().strip() for var in (self.x, self.y, self.w, self.h))):
+                            positions[self.current_index] = parse_rectangle_fields(
+                                (self.x.get(), self.y.get(), self.w.get(), self.h.get()),
+                                self.current.width, self.current.height)
+                        dmd_rect = positions.get(self.seg_dmd_index)
+                        if dmd_rect is not None:
+                            dmd_picture = self.pictures[self.seg_dmd_index]
+                            png_name = self.png_name.get().strip()
+                            validate_filename(png_name, ".png")
+                            dmd = (png_name, dmd_picture.width, dmd_picture.height,
+                                   dmd_rect, source_uri, dots)
+                            self.rects_by_image[self.seg_dmd_index] = dmd_rect
+                    if dmd is not None:
+                        expected = (output_state(self.source.parent / dmd[0]),
+                                    output_state(self.source.parent / nix_name))
+                    else:
+                        expected = output_state(self.source.parent / nix_name)
                     nix, backups = save_seg_layout(
                         self.source, groups, self.style.get(), family, nix_name,
                         backup_existing=self.backup.get(),
-                        expected_states=output_state(self.source.parent / nix_name))
+                        expected_states=expected, dmd=dmd, dmd_picture=dmd_picture)
+                    if self.current_index == self.seg_dmd_index:
+                        # Show the rectangle that went into the layout.
+                        rect = dmd_rect
                 else:
                     rect = parse_rectangle_fields((self.x.get(), self.y.get(), self.w.get(), self.h.get()),
                                                    self.current.width, self.current.height)
@@ -2646,12 +2882,19 @@ def create_app(initial_file: Path | None = None):
                     self.log_message("No backup: Make backup is off.")
                     self.status.set(f"Saved the overlay into {self.source.name}. No backup.")
             elif self.seg_mode:
+                if dmd is not None:
+                    self.log_message("Created " + dmd[0])
                 self.log_message("Created " + nix.name)
                 for backup_path in backups:
                     self.log_message("Backup " + backup_path.name)
                 self.log_message("Original B2S unchanged.")
-                self.status.set(f"Generated {nix.name} from {len(self.seg_reels)} "
-                                f"score reel(s). Original B2S unchanged.")
+                if dmd is not None:
+                    self.status.set(f"Generated {dmd[0]} and {nix.name} from "
+                                    f"{len(self.seg_reels)} score reel(s) plus the "
+                                    "DMD art. Original B2S unchanged.")
+                else:
+                    self.status.set(f"Generated {nix.name} from {len(self.seg_reels)} "
+                                    f"score reel(s). Original B2S unchanged.")
             else:
                 for line in output_report(png, nix, backups).splitlines():
                     self.log_message(line)

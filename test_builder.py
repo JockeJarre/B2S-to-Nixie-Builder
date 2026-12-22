@@ -765,6 +765,69 @@ class Builder(unittest.TestCase):
         self.assertIn("Created", self.log_text(app))
         self.assertEqual(with_scores, self.source.read_bytes())
 
+    def test_gui_seg_hybrid_keeps_dmd_workflow(self):
+        # Dark Chaos style: backglass and DMD reels plus a saved <DMD> stamp
+        # on the DMD art. The reel marks stay metadata-driven, but on the
+        # DMD view the rectangle workflow lives: the saved stamp is prefilled,
+        # auto-detect proposes it first, coords stay editable, and generation
+        # exports the DMD art as PNG beside the combined layout.
+        self.write_scores(
+            '<Score Parent="Backglass" ID="1" Digits="16" Spacing="5" '
+            'LocX="100" LocY="200" Width="600" Height="100"/>'
+            '<Score Parent="DMD" ID="2" Digits="16" Spacing="5" '
+            'LocX="56" LocY="422" Width="700" Height="100"/>')
+        self.write_displays('<DMD Target="ScoreView" X="100" Y="70" '
+                            'W="600" H="150" Dots="128,32"/>')
+        with_hybrid = self.source.read_bytes()
+        app = self.app()
+        self.assertTrue(app.seg_mode)
+        self.assertEqual(len(app.seg_reels), 2)
+        dmd_index = next(i for i, p in enumerate(app.pictures)
+                         if p.element_name.lower() == "dmdimage")
+        self.assertEqual(app.seg_dmd_index, dmd_index)
+        # The saved stamp is prefilled for the DMD view, dots included.
+        self.assertEqual(app.rects_by_image[dmd_index], (100, 70, 600, 150))
+        self.assertEqual(app.saved_rects_by_image[dmd_index], (100, 70, 600, 150))
+        self.assertEqual((app.dots_x.get(), app.dots_y.get()), ("128", "32"))
+        self.assertEqual(app.generate_button.cget("text"), "Generate PNG + .nix")
+        # The backglass view is shown first and stays metadata-only.
+        self.assertEqual(app.current.element_name.lower(), "backglassimage")
+        self.assertIsNone(app.rect)
+        self.assertTrue(app.autodetect_button.instate(["disabled"]))
+        self.assertTrue(all(e.instate(["disabled"]) for e in app.coord_entries))
+        # Switching to the DMD view restores the saved stamp and revives
+        # the rectangle workflow.
+        app.source_menu.current(dmd_index)
+        app.select_image()
+        app.root.update()
+        self.check_box(app, (100, 70, 600, 150))
+        self.assertFalse(app.autodetect_button.instate(["disabled"]))
+        self.assertFalse(app.apply_button.instate(["disabled"]))
+        self.assertFalse(all(e.instate(["disabled"]) for e in app.coord_entries))
+        self.assertTrue(app.canvas.find_withtag("reel"))
+        # Auto-detect proposes the file's own stamp as candidate 1.
+        app.autodetect_button.invoke()
+        app.root.update()
+        self.assertEqual(app.rect, (100, 70, 600, 150))
+        self.assertIn("already saves", app.status.get())
+        # Generation writes the DMD art as PNG plus the combined layout.
+        app.generate_button.invoke()
+        app.root.update()
+        nix = self.folder / (TITLE + ".nix")
+        self.assertTrue(nix.is_file())
+        self.assertTrue((self.folder / PNG).is_file())
+        layout = nix.read_text()
+        self.assertIn("- Backglass", layout)
+        scoreview = layout.split("- ScoreView", 1)[1]
+        self.assertIn("- Picture:", scoreview)
+        self.assertIn(f"Image: ./{PNG}", scoreview)
+        self.assertIn("- DMD:", scoreview)
+        self.assertIn("Rect: [100,70,600,150]", scoreview)
+        self.assertIn("Size: [128,32]", scoreview)
+        self.assertIn("Rect: [56,422,700,100]", scoreview)
+        self.assertIn("Created " + PNG, self.log_text(app))
+        self.assertEqual(with_hybrid, self.source.read_bytes())
+
     def test_gui_plain_file_stays_in_dmd_mode(self):
         app = self.app()
         self.assertFalse(app.seg_mode)
