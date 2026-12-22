@@ -743,7 +743,9 @@ class Builder(unittest.TestCase):
         self.assertTrue(app.autodetect_button.instate(["disabled"]))
         self.assertTrue(app.apply_button.instate(["disabled"]))
         self.assertTrue(all(e.instate(["disabled"]) for e in app.coord_entries))
-        self.assertTrue(app.source_menu.instate(["disabled"]))
+        # The image switch stays available in seg mode: DMD-parented reels
+        # are marked on the DMD art, backglass reels on the backglass art.
+        self.assertFalse(app.source_menu.instate(["disabled"]))
         self.assertEqual(app.generate_button.cget("text"), "Generate .nix")
         # Dragging over a marked reel must not create a DMD selection.
         ox, oy, sw, sh = app.preview_bounds
@@ -793,15 +795,19 @@ class SegDisplayTests(unittest.TestCase):
     def test_file_without_scores_section_has_no_reels(self):
         self.assertEqual(b.read_seg_reels("<Displays/>"), [])
 
-    def test_only_backglass_parented_reels_qualify(self):
-        # RUSH-style: reels sitting on the DMD art use DMD-image coordinates
-        # and must never be placed on the backglass artwork.
+    def test_both_parents_qualify_others_are_dropped(self):
+        # DMD-parented reels qualify too: they position on the DMD art and
+        # are emitted as a ScoreView section (Sword of Fury's grill windows,
+        # RUSH's score strip). Any other Parent cannot be placed and drops.
         found = b.read_seg_reels(
             '<Score Parent="DMD" Digits="14" Spacing="5" '
             'LocX="15" LocY="11" Width="444" Height="55"/>'
             '<Score Parent="Backglass" Digits="16" Spacing="5" '
-            'LocX="100" LocY="200" Width="400" Height="80"/>')
-        self.assertEqual([r["digits"] for r in found], ["16"])
+            'LocX="100" LocY="200" Width="400" Height="80"/>'
+            '<Score Parent="Topper" Digits="4" Spacing="5" '
+            'LocX="0" LocY="0" Width="100" Height="50"/>')
+        self.assertEqual([r["digits"] for r in found], ["14", "16"])
+        self.assertEqual([r.get("parent") for r in found], ["DMD", "Backglass"])
         # A reel without a Parent counts as a backglass reel.
         bare = b.read_seg_reels('<Score Digits="16" Spacing="5" '
                                 'LocX="0" LocY="0" Width="400" Height="80"/>')
@@ -834,7 +840,7 @@ class SegDisplayTests(unittest.TestCase):
 
     def test_layout_round_trips_through_the_plugin_mirror(self):
         import nixie_layout as nl
-        layout = b.render_seg_layout(2500, 2269, self.reels(),
+        layout = b.render_seg_layout([("Backglass", 2500, 2269, self.reels())],
                                      b.NO_STYLE, "Williams")
         parsed = nl.parse_layouts(layout)
         self.assertEqual(parsed[0].window, "Backglass")
@@ -845,16 +851,37 @@ class SegDisplayTests(unittest.TestCase):
         self.assertIn("Src: ctrl://default/seg?id=0", layout)
         self.assertIn("Rect: [778,1800,950,76]", layout)
 
+    def test_mixed_parents_emit_both_sections(self):
+        # Sword of Fury / Dark Chaos style: backglass reels and DMD-parented
+        # reels in one file produce a Backglass and a ScoreView section, and
+        # the seg id counter runs across both in output order.
+        import nixie_layout as nl
+        reels = b.read_seg_reels(
+            '<Score Parent="Backglass" Digits="8" Spacing="5" '
+            'LocX="10" LocY="10" Width="400" Height="80"/>'
+            '<Score Parent="DMD" Digits="16" Spacing="5" '
+            'LocX="15" LocY="11" Width="444" Height="55"/>')
+        layout = b.render_seg_layout(
+            [("Backglass", 1920, 1080, reels[:1]),
+             ("ScoreView", 932, 173, reels[1:])],
+            b.NO_STYLE, "Gottlieb")
+        parsed = nl.parse_layouts(layout)
+        self.assertEqual([section.window for section in parsed],
+                         ["Backglass", "ScoreView"])
+        self.assertIn("Rect: [15,11,444,55]", layout)
+        self.assertEqual(parsed[1].visuals[0].n_elements, 16)
+        self.assertIn("Src: ctrl://default/seg?id=1", layout)
+
     def test_style_and_family_validation(self):
-        single = self.reels(self.REELS[0])
+        single = [("Backglass", 2500, 2269, self.reels(self.REELS[0]))]
         self.assertIn("Style: Blue VFD",
-                      b.render_seg_layout(2500, 2269, single, "Blue VFD"))
+                      b.render_seg_layout(single, "Blue VFD"))
         with self.assertRaises(ValueError):
-            b.render_seg_layout(2500, 2269, single, "LCD")
+            b.render_seg_layout(single, "LCD")
         with self.assertRaises(ValueError):
-            b.render_seg_layout(2500, 2269, single, b.NO_STYLE, "Sega")
+            b.render_seg_layout(single, b.NO_STYLE, "Sega")
         with self.assertRaises(ValueError):
-            b.render_seg_layout(2500, 2269, [], b.NO_STYLE)
+            b.render_seg_layout([], b.NO_STYLE)
 
 
 if __name__ == "__main__":

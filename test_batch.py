@@ -670,28 +670,58 @@ class SegBatchTests(unittest.TestCase):
         self.assertEqual(row.status, "Skipped")
         self.assertIn("artwork", row.reason)
 
-    def test_dmd_parented_reels_with_authored_displays_skip(self):
-        # RUSH-style: every reel sits on the DMD art, so the file is an
-        # ordinary DMD file and the authored <Displays> skip applies again.
+    def test_dmd_parented_reels_with_authored_displays_seg_route(self):
+        # RUSH-style: every reel sits on the DMD art. Metadata still wins
+        # over the authored <Displays> skip: the file becomes a seg file
+        # whose ScoreView section spans the DMD art in DMD coordinates.
         reel = ('<Score Parent="DMD" Digits="14" Spacing="5" '
                 'LocX="15" LocY="11" Width="444" Height="55"/>')
         displays = ('<Displays><DMD Target="Backglass" X="397" Y="1361" '
                     'W="937" H="205"/></Displays>')
         source = seg_fixture(self.base, "Rush", reel, displays, tags=("DMDImage",))
         row, _ = b.inspect_batch(source)
-        self.assertFalse(row.seg)
-        self.assertEqual(row.status, "Skipped")
-        self.assertIn("<Displays>", row.reason)
-
-    def test_dmd_only_reels_fall_through_to_detection(self):
-        # Without score reels on the backglass, ordinary DMD detection runs.
-        reel = ('<Score Parent="DMD" Digits="14" Spacing="5" '
-                'LocX="15" LocY="11" Width="444" Height="55"/>')
-        source = seg_fixture(self.base, "Comet", reel, tags=("DMDImage",))
-        row, _ = b.inspect_batch(source)
-        self.assertFalse(row.seg)
+        self.assertTrue(row.seg)
         self.assertEqual(row.status, "Ready", row.reason)
-        self.assertTrue(row.best)
+        results = self.generate([row])
+        self.assertEqual(results[0].status, "Generated", results[0].reason)
+        layout = source.with_suffix(".nix").read_text()
+        self.assertIn("- ScoreView", layout)
+        self.assertIn("Rect: [15,11,444,55]", layout)
+        self.assertNotIn("- Backglass", layout)
+
+    def test_dmd_only_reels_emit_scoreview_section(self):
+        # Sword of Fury style: DMD-parented reels are seg-routed too, never
+        # dropped and never sent to DMD image detection.
+        reel = ('<Score Parent="DMD" Digits="7" Spacing="5" '
+                'LocX="78" LocY="40" Width="399" Height="69"/>')
+        source = seg_fixture(self.base, "Sof", reel, tags=("DMDImage",))
+        row, _ = b.inspect_batch(source)
+        self.assertTrue(row.seg)
+        self.assertEqual(row.status, "Ready", row.reason)
+        results = self.generate([row])
+        self.assertEqual(results[0].status, "Generated", results[0].reason)
+        layout = source.with_suffix(".nix").read_text()
+        self.assertIn("- ScoreView", layout)
+        self.assertIn("Rect: [78,40,399,69]", layout)
+
+    def test_mixed_parents_emit_both_sections_in_batch(self):
+        # Dark Chaos style: one backglass reel plus DMD reels produce both
+        # sections; each spans its own artwork.
+        reels = (self.REEL +
+                 '<Score Parent="DMD" Digits="16" Spacing="5" '
+                 'LocX="15" LocY="11" Width="444" Height="55"/>')
+        source = seg_fixture(self.base, "Chaos", reels,
+                             tags=("BackglassImage", "DMDImage"))
+        row, _ = b.inspect_batch(source)
+        self.assertTrue(row.seg)
+        self.assertEqual(row.status, "Ready", row.reason)
+        results = self.generate([row])
+        self.assertEqual(results[0].status, "Generated", results[0].reason)
+        layout = source.with_suffix(".nix").read_text()
+        self.assertIn("- Backglass", layout)
+        self.assertIn("- ScoreView", layout)
+        self.assertIn("Rect: [100,200,400,80]", layout)
+        self.assertIn("Rect: [15,11,444,55]", layout)
 
     def test_seg_generation_backs_up_existing_nix(self):
         source = seg_fixture(self.base, "Rerun", self.REEL)

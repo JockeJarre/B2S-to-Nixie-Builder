@@ -653,18 +653,19 @@ SEG_STYLE_OPTIONS = (NO_STYLE,) + STYLES + ("Blue VFD", "Green VFD")
 
 
 def read_seg_reels(text: str) -> list[dict]:
-    """Attribute dicts of every backglass <Score> reel, in document order.
+    """Attribute dicts of every positionable <Score> reel, in document order.
 
     Score reels are B2S's description of segment and alphanumeric displays:
     Digits is the element count, LocX/LocY/Width/Height the window on the
     parent art, Spacing the gap between digits. Keys are lower-cased.
 
-    Only Parent="Backglass" reels qualify (a reel without a Parent counts as
-    one): their coordinates live on the backglass artwork, the only space a
-    Backglass .nix spans. Reels parented to the DMD sit inside the DMD image
-    instead — RUSH's 2x14-digit score strip, for example, uses 932x173 DMD
-    coordinates — so placing them on the backglass would put them in the
-    wrong spot entirely. Such files keep their ordinary DMD routing.
+    Each reel lives on one of two artworks: Parent="Backglass" (a reel
+    without a Parent counts as one) positions on the backglass image,
+    Parent="DMD" positions on the DMD image — Sword of Fury's grill windows
+    and RUSH's score strip, for example, use DMD-image coordinates. The .nix
+    output mirrors that split with a Backglass and/or a ScoreView section,
+    each spanning its own artwork 1:1. A reel with any other Parent cannot
+    be placed on either art and is dropped.
     """
     reels = []
     for score in _SCORE_CHILD_RE.finditer(text):
@@ -672,7 +673,7 @@ def read_seg_reels(text: str) -> list[dict]:
         for found in _DMD_ATTR_RE.finditer(score.group(0)):
             name, double, single = found.group(1), found.group(2), found.group(3)
             attrs[name.lower()] = double if double is not None else single
-        if (attrs.get("parent") or "backglass").lower() != "backglass":
+        if (attrs.get("parent") or "backglass").lower() not in ("backglass", "dmd"):
             continue
         reels.append(attrs)
     return reels
@@ -735,57 +736,93 @@ def parse_seg_reels(reels: list[dict], width: int, height: int) -> list[dict]:
     return parsed
 
 
-def render_seg_layout(width: int, height: int, reels: list[dict], style: str,
-                      family: str = "") -> str:
-    """A Backglass .nix layout: one SegDisplay visual per score reel.
+def seg_layout_groups(reels: list[dict], pictures: list[PictureCandidate]):
+    """Split score reels into per-artwork groups: the editor and batch share
+    these so both mark and position exactly the same reels.
 
-    The layout spans the whole backglass so its units map 1:1 onto the art
-    (the plugin fits the layout to the view and letterboxes only on mismatch).
-    NElements and XPos always agree because the plugin silently skips a seg
-    visual whose element count differs from the controller's seg source.
+    Returns a list of (image_index, target, width, height, parsed, total),
+    backglass first: target is the .nix section name ("Backglass" for
+    backglass-parented reels, "ScoreView" for DMD-parented ones), parsed are
+    the reels whose window fits that artwork and total the raw reel count of
+    the group. image_index is None when the file carries reels for that
+    parent but embeds no matching artwork — the group still appears so
+    callers can report the reels that could not be placed.
+    """
+    groups = []
+    for target, wanted in (("Backglass", "backglass"), ("ScoreView", "dmd")):
+        group = [r for r in reels
+                 if (r.get("parent") or "backglass").lower() == wanted]
+        if not group:
+            continue
+        index = overlay_image_index(pictures, target)
+        if index is None:
+            groups.append((None, target, 0, 0, [], len(group)))
+            continue
+        pic = pictures[index]
+        groups.append((index, target, pic.width, pic.height,
+                       parse_seg_reels(group, pic.width, pic.height),
+                       len(group)))
+    return groups
+
+
+def render_seg_layout(groups, style: str, family: str = "") -> str:
+    """A .nix layout with one section per artwork group.
+
+    groups is a list of (target, width, height, reels) — a Backglass section
+    spanning the backglass art and/or a ScoreView section spanning the DMD
+    art, so every view's reels map 1:1 onto its own artwork (the plugin fits
+    the layout to the view and letterboxes only on mismatch). The seg id
+    counter runs across the sections in output order. NElements and XPos
+    always agree because the plugin silently skips a seg visual whose element
+    count differs from the controller's seg source.
     """
     if style not in SEG_STYLE_OPTIONS:
         raise ValueError(f"Unsupported style selection: {style}")
     if family not in ("",) + SEG_FAMILIES:
         raise ValueError(f"Unsupported display family: {family}")
-    blocks = []
-    for index, reel in enumerate(reels):
-        try:
-            x = int(float(reel["locx"]))
-            y = int(float(reel["locy"]))
-            w = int(float(reel["width"]))
-            h = int(float(reel["height"]))
-            digits = int(float(reel["digits"]))
-            spacing = float(reel.get("spacing") or 0)
-        except (KeyError, ValueError, TypeError):
-            continue
-        if digits < 1 or w < MIN_SIDE or h < MIN_SIDE:
-            continue
-        validate_rect((x, y, w, h), width, height)
-        offsets = seg_x_offsets(w, digits, spacing)
-        lines = [
-            "        - SegDisplay:",
-            f"            Rect: [{x},{y},{w},{h}]",
-            f"            Src: ctrl://default/seg?id={index}",
-            f"            NElements: {digits}",
-            "            XPos: [" + ", ".join(f"{o:g}" for o in offsets) + "]",
-        ]
-        if family:
-            lines.append(f"            Type: {family}")
-        if style != NO_STYLE:
-            lines.append(f"            Style: {style}")
-        blocks.append("\n".join(lines))
-    if not blocks:
+    sections = []
+    index = 0
+    for target, width, height, reels in groups:
+        blocks = []
+        for reel in reels:
+            try:
+                x = int(float(reel["locx"]))
+                y = int(float(reel["locy"]))
+                w = int(float(reel["width"]))
+                h = int(float(reel["height"]))
+                digits = int(float(reel["digits"]))
+                spacing = float(reel.get("spacing") or 0)
+            except (KeyError, ValueError, TypeError):
+                continue
+            if digits < 1 or w < MIN_SIDE or h < MIN_SIDE:
+                continue
+            validate_rect((x, y, w, h), width, height)
+            offsets = seg_x_offsets(w, digits, spacing)
+            lines = [
+                "        - SegDisplay:",
+                f"            Rect: [{x},{y},{w},{h}]",
+                f"            Src: ctrl://default/seg?id={index}",
+                f"            NElements: {digits}",
+                "            XPos: [" + ", ".join(f"{o:g}" for o in offsets) + "]",
+            ]
+            if family:
+                lines.append(f"            Type: {family}")
+            if style != NO_STYLE:
+                lines.append(f"            Style: {style}")
+            blocks.append("\n".join(lines))
+            index += 1
+        if blocks:
+            sections.append(
+                f"- {target}\n"
+                f"    Width: {width}\n"
+                f"    Height: {height}\n"
+                "    Fit: Contain\n\n"
+                "    Visuals:\n"
+                + "\n\n".join(blocks) + "\n")
+    if not sections:
         raise ValueError("The B2S file carries no usable score reels for a "
                          "segment display layout.")
-    return (
-        "- Backglass\n"
-        f"    Width: {width}\n"
-        f"    Height: {height}\n"
-        "    Fit: Contain\n\n"
-        "    Visuals:\n"
-        + "\n\n".join(blocks) + "\n"
-    )
+    return "\n".join(sections)
 
 
 def read_b2s_text(path: Path):
@@ -1029,21 +1066,22 @@ def save_outputs(picture: PictureCandidate, source: Path,
     return paths[0], paths[1], list(backups.values())
 
 
-def save_seg_layout(source: Path, width: int, height: int, reels: list[dict],
-                    style: str, family: str, nix_filename: str,
-                    backup_existing: bool = False, *,
+def save_seg_layout(source: Path, groups, style: str, family: str,
+                    nix_filename: str, backup_existing: bool = False, *,
                     expected_states=None) -> tuple[Path, list[Path]]:
     """Write a SegDisplay .nix layout beside the B2S; return (path, backups).
 
-    Score reels position themselves from the file's <Scores> metadata, so
-    unlike the DMD path no PNG artwork is extracted. The same state,
-    backup and atomic-install rules as save_outputs apply.
+    groups is the (target, width, height, reels) list from render_seg_layout:
+    a Backglass section, a ScoreView section, or both. Score reels position
+    themselves from the file's <Scores> metadata, so unlike the DMD path no
+    PNG artwork is extracted. The same state, backup and atomic-install
+    rules as save_outputs apply.
     """
     validate_filename(nix_filename, ".nix")
     path = source.parent / nix_filename
     if source.resolve() == path.resolve():
         raise ValueError("Cannot overwrite the original B2S file")
-    layout = render_seg_layout(width, height, reels, style, family)
+    layout = render_seg_layout(groups, style, family)
     state = output_state(path)
     if expected_states is not None and state != expected_states:
         raise FileExistsError("Outputs changed since preview. Scan again.")
@@ -1074,9 +1112,13 @@ class BatchItem:
     states: tuple = ()
     fingerprint: bytes = b""
     # Seg (alphanumeric/segment) display file: scoring comes from <Scores>
-    # reels, never from image detection. reels holds the parsed reel dicts.
+    # reels, never from image detection. reels holds every parsed reel dict
+    # (backglass group first); seg_groups holds the per-artwork
+    # (image_index, target, width, height, parsed, total) tuples from
+    # seg_layout_groups that generation writes as .nix sections.
     seg: bool = False
     reels: tuple = ()
+    seg_groups: tuple = ()
 
     @property
     def names(self):
@@ -1122,24 +1164,27 @@ def inspect_batch(source, tables=None):
             text = None
         reels = read_seg_reels(text) if text is not None else []
         if reels:
-            # Metadata wins, always: backglass <Score> reels mean the scoring
-            # displays are segment/alphanumeric, never DMD/LCD. Even an
-            # authored <Displays> section does not turn such a file into a
-            # DMD file; their own rectangles position them on the backglass
-            # art and image detection never runs. Files whose reels all sit
-            # on the DMD (Parent="DMD") never get here and keep DMD routing.
+            # Metadata wins, always: <Score> reels mean the scoring displays
+            # are segment/alphanumeric, never DMD/LCD — whether they sit on
+            # the backglass art or on the DMD art (Sword of Fury's grill
+            # panel, RUSH's score strip). Even an authored <Displays> section
+            # does not turn such a file into a DMD file; the reels' own
+            # rectangles position them on their parent art and image
+            # detection never runs.
             digest = hashlib.sha256()
             try:
                 pics = picture_candidates(source, digest=digest)
             except ValueError:
                 pics = []
-            pic = next((p for p in pics if p.element_name.lower() == "backglassimage"),
-                       pics[0] if pics else None)
-            if pic is None:
+            groups = seg_layout_groups(reels, pics)
+            placed = [g for g in groups if g[0] is not None]
+            if not placed:
                 return replace(item, status="Skipped",
                                reason="No embedded artwork to position the score reels on."), None
-            parsed = parse_seg_reels(reels, pic.width, pic.height)
-            item = replace(item, seg=True, reels=tuple(parsed), artwork=pic.description,
+            parsed = [reel for g in placed for reel in g[4]]
+            pic = pics[placed[0][0]]
+            item = replace(item, seg=True, reels=tuple(parsed),
+                           seg_groups=tuple(groups), artwork=pic.description,
                            fingerprint=digest.digest())
             reasons = []
             if len(parsed) != len(reels):
@@ -1292,8 +1337,11 @@ def generate_batch(rows, allow_replace, style, source_uri, dots, cancel, progres
             if row.seg:
                 family = classify_display_family(row.reels)
                 nix_name = row.names[1]
+                groups = [(target, width, height, list(parsed))
+                          for _, target, width, height, parsed, _ in row.seg_groups
+                          if parsed]
                 nix_path, backups = save_seg_layout(
-                    row.source, pic.width, pic.height, list(row.reels), style, family,
+                    row.source, groups, style, family,
                     nix_name, backup_existing=allow_replace,
                     expected_states=row.states[1] if len(row.states) == 2 else None)
                 lines = ["Created " + nix_path.name]
@@ -1989,11 +2037,10 @@ def create_app(initial_file: Path | None = None):
             except (ValueError, OSError):
                 saved = []
             if reels:
-                # Metadata wins: backglass <Score> reels mean the scoring
-                # displays are segment/alphanumeric (SegDisplay), never
-                # dot-matrix DMDs. Image detection must not run for these
-                # files. (DMD-parented reels never reach here; the file keeps
-                # its ordinary DMD routing.)
+                # Metadata wins: <Score> reels mean the scoring displays are
+                # segment/alphanumeric (SegDisplay), never dot-matrix DMDs —
+                # whether the reels sit on the backglass art or on the DMD
+                # art. Image detection must not run for these files.
                 self.enter_seg_mode(reels)
             else:
                 self.exit_seg_mode()
@@ -2007,8 +2054,9 @@ def create_app(initial_file: Path | None = None):
             """Switch the editor to the SegDisplay path for this file.
 
             The <Scores> metadata already carries every reel's position on
-            the backglass art, so the editor only marks the reels for
-            confirmation; they are never moved or resized. DMD detection,
+            its parent art — backglass reels on the backglass artwork, DMD
+            reels on the DMD artwork — so the editor only marks the reels
+            for confirmation; they are never moved or resized. DMD detection,
             the PNG export and the in-file mode all stand down while a
             score-reel file is open.
             """
@@ -2017,15 +2065,14 @@ def create_app(initial_file: Path | None = None):
             self.detection_index = 0
             self.next_button.configure(state="disabled")
             self.autodetect_button.configure(state="disabled")
-            # Score reels are positioned on the backglass artwork.
-            idx = next((i for i, pic in enumerate(self.pictures)
-                        if pic.element_name.lower() == "backglassimage"), 0)
+            # Reels are grouped per artwork; the marks follow whichever view
+            # is shown, so the image switch stays available.
+            self.seg_groups = seg_layout_groups(reels, self.pictures)
+            placed = [g for g in self.seg_groups if g[0] is not None]
+            idx = placed[0][0] if placed else 0
             self.current = self.pictures[idx]
             self.current_index = idx
             self.source_menu.current(idx)
-            self.source_menu.configure(state="disabled")
-            for btn in self.image_buttons.values():
-                btn.configure(state="disabled")
             # The rectangle fields and drag selection stand down: the
             # metadata positions are authoritative, nothing is editable.
             self.rect_label.configure(text="Score windows (from B2S metadata)")
@@ -2041,8 +2088,18 @@ def create_app(initial_file: Path | None = None):
             self.output_mode.set("files")
             self.update_mode()
             self.seg_frame.pack(fill="x", pady=(6, 0), after=self.style_combo)
-            parsed = parse_seg_reels(reels, self.current.width, self.current.height)
+            parsed = [reel for g in placed for reel in g[4]]
             self.seg_reels = parsed
+            # Marks per image index: the backglass reels on the backglass
+            # art, the DMD reels on the DMD art (Sword of Fury's grill
+            # windows). Switching views re-marks by image index.
+            self.seg_reel_marks = [
+                (idx, x, y, w, h, digits)
+                for idx, _target, _width, _height, group, _total
+                in self.seg_groups
+                for x, y, w, h, digits in (
+                    (r["locx"], r["locy"], r["width"], r["height"], r["digits"])
+                    for r in group)]
             self.drag_start = None
             self.rect = None
             for var in (self.x, self.y, self.w, self.h):
@@ -2054,10 +2111,11 @@ def create_app(initial_file: Path | None = None):
                                 f"<Scores> metadata"
                                 + (f", {dropped} unusable" if dropped else "")
                                 + ". Positions come from the B2S file and are marked "
-                                  "on the artwork for confirmation.")
+                                  "on the artwork for confirmation; switch between "
+                                  "the embedded images to see every reel.")
             else:
                 self.status.set("The file defines score reels, but none fits the "
-                                "backglass artwork. Nothing to position.")
+                                "embedded artwork. Nothing to position.")
 
         def exit_seg_mode(self):
             """Restore the DMD editor UI after a seg file was open."""
@@ -2065,6 +2123,8 @@ def create_app(initial_file: Path | None = None):
                 return
             self.seg_mode = False
             self.seg_reels = []
+            self.seg_groups = []
+            self.seg_reel_marks = []
             self.seg_family.set("(auto)")
             self.seg_frame.pack_forget()
             self.rect_label.configure(text="DMD rectangle (original pixels)")
@@ -2175,6 +2235,10 @@ def create_app(initial_file: Path | None = None):
             for var in (self.x, self.y, self.w, self.h):
                 var.set("")
             self.redraw()
+            if self.seg_mode:
+                # Nothing is selectable in seg mode; redraw already marked
+                # the reels that live on this artwork.
+                return
             saved = self.rects_by_image.get(idx)
             if saved is not None:
                 self.set_rect(saved, f"Restored the position saved for {self.current.description}.")
@@ -2182,7 +2246,9 @@ def create_app(initial_file: Path | None = None):
             # Automatically propose a location on every image selection, but
             # never generate or save until the user explicitly chooses to.
             # A saved overlay in the file suppresses this once at load time.
-            if autodetect:
+            # Seg mode never detects: the reels' metadata positions are the
+            # only marks, on whichever artwork is shown.
+            if autodetect and not self.seg_mode:
                 self.auto_detect()
 
         def set_rect(self, rect: tuple[int, int, int, int], message: str) -> None:
@@ -2373,10 +2439,12 @@ def create_app(initial_file: Path | None = None):
             self.canvas.delete("all")
             self.canvas.create_image(ox, oy, anchor="nw", image=self.preview_img, tags="art")
             if self.seg_mode:
-                # Mark every score reel from the metadata; none is selected.
-                for index, reel in enumerate(self.seg_reels):
-                    self.draw_reel_outline(index, (reel["locx"], reel["locy"],
-                                                   reel["width"], reel["height"]))
+                # Mark the score reels that live on the currently shown
+                # artwork; none is selected.
+                for index, (_idx, x, y, w, h, _digits) in enumerate(self.seg_reel_marks):
+                    if _idx != self.current_index:
+                        continue
+                    self.draw_reel_outline(index, (x, y, w, h))
             if self.rect:
                 self.draw_box(self.rect)
 
@@ -2517,8 +2585,9 @@ def create_app(initial_file: Path | None = None):
                                            source_uri, dots, backup=self.backup.get())
                 elif self.seg_mode:
                     # SegDisplay layout: one visual per score reel, exactly
-                    # as positioned on the backglass art. No PNG is needed;
-                    # the plugin renders the reels over the table's own art.
+                    # as positioned on its parent art (backglass or DMD).
+                    # No PNG is needed; the plugin renders the reels over
+                    # the table's own art.
                     nix_name = self.nix_name.get().strip()
                     validate_filename(nix_name, ".nix")
                     notice = layout_notice(self.source, nix_name)
@@ -2526,9 +2595,12 @@ def create_app(initial_file: Path | None = None):
                             "Check VPX compatibility", notice + "\n\nGenerate anyway?"):
                         return
                     family = classify_display_family(self.seg_reels, self.seg_family.get())
+                    groups = [(target, width, height, list(parsed))
+                              for _idx, target, width, height, parsed, _total
+                              in self.seg_groups
+                              if parsed]
                     nix, backups = save_seg_layout(
-                        self.source, self.current.width, self.current.height,
-                        self.seg_reels, self.style.get(), family, nix_name,
+                        self.source, groups, self.style.get(), family, nix_name,
                         backup_existing=self.backup.get(),
                         expected_states=output_state(self.source.parent / nix_name))
                 else:
