@@ -604,5 +604,111 @@ class BatchTests(unittest.TestCase):
         self.assertEqual(before, {p:fingerprint(p) for p in paths})
 
 
+def seg_fixture(folder, name, scores, displays="", tags=("BackglassImage",)):
+    """A B2S file whose scoring comes from <Scores> reels, like a seg table."""
+    source = fixture(folder, name, tags=tags)
+    text = source.read_text()
+    text = text.replace("</DirectB2SData>",
+                        f"<Scores>{scores}</Scores>{displays}</DirectB2SData>")
+    source.write_text(text)
+    return source
+
+
+class SegBatchTests(unittest.TestCase):
+    """<Score> metadata routes a file to SegDisplay, ahead of everything else."""
+
+    REEL = ('<Score Parent="Backglass" ID="1" Digits="16" Spacing="5" '
+            'LocX="100" LocY="200" Width="400" Height="80"/>')
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(dir=Path(__file__).parent)
+        self.addCleanup(temp.cleanup)
+        self.base = Path(temp.name)
+        self.stop = threading.Event()
+        self.log = []
+
+    def generate(self, rows, **kwargs):
+        return b.generate_batch(rows, kwargs.pop("replace", False), b.NO_STYLE,
+                                b.OMIT_SOURCE, (128, 32), self.stop,
+                                self.log.append, **kwargs)
+
+    def test_score_metadata_beats_authored_displays(self):
+        displays = ('<Displays><DMD Target="Backglass" X="1" Y="2" W="300" H="80"/>'
+                    '</Displays>')
+        source = seg_fixture(self.base, "Mixed", self.REEL, displays)
+        before = fingerprint(source)
+        row, _ = b.inspect_batch(source)
+        # The authored <Displays> skip must not fire: metadata wins.
+        self.assertEqual(row.status, "Ready", row.reason)
+        self.assertTrue(row.seg)
+        self.assertIn("reel", row.detection)
+        results = self.generate([row])
+        self.assertEqual(results[0].status, "Generated", results[0].reason)
+        layout = source.with_suffix(".nix").read_text()
+        self.assertIn("- SegDisplay", layout)
+        self.assertIn("Rect: [100,200,400,80]", layout)
+        # No PNG is ever extracted for a seg file, and the B2S stays untouched.
+        self.assertFalse((self.base / b.suggest_png_name(source)).exists())
+        self.assertEqual(fingerprint(source), before)
+        # In-file mode only writes DMD overlays; seg rows are skipped there.
+        rows = b.scan_batch([self.base], True, self.stop, self.log.append)
+        results = self.generate(rows, in_file=True)
+        self.assertEqual(results[0].status, "Skipped")
+        self.assertIn(".nix", results[0].reason)
+
+    def test_out_of_bounds_reels_need_review(self):
+        bad = '<Score Digits="16" Spacing="5" LocX="700" LocY="10" Width="400" Height="80"/>'
+        source = seg_fixture(self.base, "Bounds", self.REEL + bad)
+        row, _ = b.inspect_batch(source)
+        self.assertEqual(row.status, "Needs Review")
+        self.assertIn("do not fit", row.reason)
+        self.assertEqual(len(row.reels), 1)
+
+    def test_score_reels_without_artwork_are_skipped(self):
+        source = seg_fixture(self.base, "NoArt", self.REEL, tags=())
+        row, _ = b.inspect_batch(source)
+        self.assertEqual(row.status, "Skipped")
+        self.assertIn("artwork", row.reason)
+
+    def test_dmd_parented_reels_with_authored_displays_skip(self):
+        # RUSH-style: every reel sits on the DMD art, so the file is an
+        # ordinary DMD file and the authored <Displays> skip applies again.
+        reel = ('<Score Parent="DMD" Digits="14" Spacing="5" '
+                'LocX="15" LocY="11" Width="444" Height="55"/>')
+        displays = ('<Displays><DMD Target="Backglass" X="397" Y="1361" '
+                    'W="937" H="205"/></Displays>')
+        source = seg_fixture(self.base, "Rush", reel, displays, tags=("DMDImage",))
+        row, _ = b.inspect_batch(source)
+        self.assertFalse(row.seg)
+        self.assertEqual(row.status, "Skipped")
+        self.assertIn("<Displays>", row.reason)
+
+    def test_dmd_only_reels_fall_through_to_detection(self):
+        # Without score reels on the backglass, ordinary DMD detection runs.
+        reel = ('<Score Parent="DMD" Digits="14" Spacing="5" '
+                'LocX="15" LocY="11" Width="444" Height="55"/>')
+        source = seg_fixture(self.base, "Comet", reel, tags=("DMDImage",))
+        row, _ = b.inspect_batch(source)
+        self.assertFalse(row.seg)
+        self.assertEqual(row.status, "Ready", row.reason)
+        self.assertTrue(row.best)
+
+    def test_seg_generation_backs_up_existing_nix(self):
+        source = seg_fixture(self.base, "Rerun", self.REEL)
+        row, _ = b.inspect_batch(source)
+        self.assertEqual(row.status, "Ready", row.reason)
+        self.generate([row])
+        nix = source.with_suffix(".nix")
+        nix.write_bytes(b"personal settings")
+        rows = b.scan_batch([self.base], True, self.stop, self.log.append)
+        # Replacement off: the existing .nix holds the row back.
+        self.assertEqual(rows[0].existing, ".nix")
+        results = self.generate(rows)
+        self.assertEqual(results[0].status, "Skipped")
+        results = self.generate(rows, replace=True)
+        self.assertEqual(results[0].status, "Generated", results[0].reason)
+        self.assertEqual(next(self.base.glob("*.nix.bak-*")).read_bytes(), b"personal settings")
+
+
 if __name__ == "__main__":
     unittest.main()

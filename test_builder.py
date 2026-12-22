@@ -699,5 +699,142 @@ class Builder(unittest.TestCase):
         self.check_dpi(144)
 
 
+    def write_scores(self, reels):
+        """Give the fixture file a <Scores> section with the given reels."""
+        self.source_written = True
+        text = self.source.read_text()
+        self.source.write_text(text.replace("</DirectB2SData>",
+                                            f"<Scores>{reels}</Scores></DirectB2SData>"))
+
+    def test_gui_seg_mode_is_metadata_readonly(self):
+        self.write_scores(
+            '<Score Parent="Backglass" ID="1" Digits="16" Spacing="5" '
+            'LocX="100" LocY="200" Width="600" Height="100"/>'
+            '<Score Parent="Backglass" ID="2" Digits="16" Spacing="5" '
+            'LocX="100" LocY="350" Width="600" Height="100"/>')
+        with_scores = self.source.read_bytes()
+        app = self.app()
+        self.assertTrue(app.seg_mode)
+        # The reels come from the metadata: nothing is selectable or editable.
+        self.assertEqual(len(app.seg_reels), 2)
+        self.assertIsNone(app.rect)
+        self.assertTrue(app.canvas.find_withtag("reel"))
+        self.assertTrue(app.autodetect_button.instate(["disabled"]))
+        self.assertTrue(app.apply_button.instate(["disabled"]))
+        self.assertTrue(all(e.instate(["disabled"]) for e in app.coord_entries))
+        self.assertTrue(app.source_menu.instate(["disabled"]))
+        self.assertEqual(app.generate_button.cget("text"), "Generate .nix")
+        # Dragging over a marked reel must not create a DMD selection.
+        ox, oy, sw, sh = app.preview_bounds
+        app.start_drag(type("E", (), {"x": ox + sw // 2, "y": oy + sh // 2})())
+        app.root.update()
+        self.assertIsNone(app.rect)
+        # Generation writes only the .nix with the metadata rectangles.
+        app.generate_button.invoke()
+        app.root.update()
+        nix = self.folder / (TITLE + ".nix")
+        self.assertTrue(nix.is_file())
+        layout = nix.read_text()
+        self.assertIn("Rect: [100,200,600,100]", layout)
+        self.assertIn("Rect: [100,350,600,100]", layout)
+        self.assertIn("Type: Williams", layout)
+        self.assertFalse((self.folder / PNG).exists())
+        self.assertIn("Created", self.log_text(app))
+        self.assertEqual(with_scores, self.source.read_bytes())
+
+    def test_gui_plain_file_stays_in_dmd_mode(self):
+        app = self.app()
+        self.assertFalse(app.seg_mode)
+        self.assertEqual(app.generate_button.cget("text"), "Generate PNG + .nix")
+
+
+class SegDisplayTests(unittest.TestCase):
+    """Metadata-driven SegDisplay output: reels in, Backglass .nix out."""
+
+    REELS = (
+        '<Score Parent="Backglass" ID="1" ReelType="Dream7LED14" Digits="16" '
+        'Spacing="5" LocX="778" LocY="1800" Width="950" Height="76"/>',
+        '<Score Parent="Backglass" ID="2" ReelType="Dream7LED8" Digits="16" '
+        'Spacing="5" LocX="778" LocY="1942" Width="950" Height="76"/>',
+        '<Score Parent="Backglass" ID="3" ReelType="Dream7LED8" Digits="1" '
+        'Spacing="5" LocX="10" LocY="10" Width="48" Height="76"/>',
+    )
+
+    def reels(self, *texts):
+        return b.read_seg_reels("".join(texts or self.REELS))
+
+    def test_read_seg_reels_lowercases_and_keeps_order(self):
+        found = self.reels()
+        self.assertEqual([r["id"] for r in found], ["1", "2", "3"])
+        self.assertEqual(found[0]["digits"], "16")
+        self.assertEqual(found[0]["reeltype"], "Dream7LED14")
+
+    def test_file_without_scores_section_has_no_reels(self):
+        self.assertEqual(b.read_seg_reels("<Displays/>"), [])
+
+    def test_only_backglass_parented_reels_qualify(self):
+        # RUSH-style: reels sitting on the DMD art use DMD-image coordinates
+        # and must never be placed on the backglass artwork.
+        found = b.read_seg_reels(
+            '<Score Parent="DMD" Digits="14" Spacing="5" '
+            'LocX="15" LocY="11" Width="444" Height="55"/>'
+            '<Score Parent="Backglass" Digits="16" Spacing="5" '
+            'LocX="100" LocY="200" Width="400" Height="80"/>')
+        self.assertEqual([r["digits"] for r in found], ["16"])
+        # A reel without a Parent counts as a backglass reel.
+        bare = b.read_seg_reels('<Score Digits="16" Spacing="5" '
+                                'LocX="0" LocY="0" Width="400" Height="80"/>')
+        self.assertEqual(len(bare), 1)
+
+    def test_stern_scores_wrapper_without_reels_is_not_a_seg_file(self):
+        # Stern B2S files carry a self-closing <Scores .../> attribute element
+        # with no <Score> reels; that must not route the file to SegDisplay.
+        self.assertEqual(b.read_seg_reels(
+            '<Scores ReelCountOfIntermediates="0" ReelRollingDirection="Up" '
+            'ReelRollingInterval="0" />'), [])
+
+    def test_classify_family(self):
+        self.assertEqual(b.classify_display_family(self.reels()), "Williams")
+        self.assertEqual(b.classify_display_family(self.reels(), "Gottlieb"),
+                         "Gottlieb")
+        # A 7-digit reel (Williams 1986 High Speed style) carries no hint.
+        seven = b.read_seg_reels(
+            '<Score Digits="7" Spacing="5" LocX="0" LocY="0" '
+            'Width="500" Height="93"/>')
+        self.assertEqual(b.classify_display_family(seven), "")
+
+    def test_seg_x_offsets(self):
+        # High Speed reel: 500 px, 7 digits, 5 px gap -> 67.14 wide, 72.14 pitch.
+        offsets = b.seg_x_offsets(500, 7, 5)
+        self.assertEqual(len(offsets), 7)
+        self.assertEqual(offsets[0], 0.0)
+        self.assertEqual(offsets[1], 72.14)
+        self.assertEqual(b.seg_x_offsets(500, 1, 5), [0.0])
+
+    def test_layout_round_trips_through_the_plugin_mirror(self):
+        import nixie_layout as nl
+        layout = b.render_seg_layout(2500, 2269, self.reels(),
+                                     b.NO_STYLE, "Williams")
+        parsed = nl.parse_layouts(layout)
+        self.assertEqual(parsed[0].window, "Backglass")
+        visuals = parsed[0].visuals
+        self.assertEqual([v.n_elements for v in visuals], [16, 16, 1])
+        self.assertEqual(visuals[0].seg_family, "Williams")
+        self.assertEqual(len(visuals[0].x_offsets), 16)
+        self.assertIn("Src: ctrl://default/seg?id=0", layout)
+        self.assertIn("Rect: [778,1800,950,76]", layout)
+
+    def test_style_and_family_validation(self):
+        single = self.reels(self.REELS[0])
+        self.assertIn("Style: Blue VFD",
+                      b.render_seg_layout(2500, 2269, single, "Blue VFD"))
+        with self.assertRaises(ValueError):
+            b.render_seg_layout(2500, 2269, single, "LCD")
+        with self.assertRaises(ValueError):
+            b.render_seg_layout(2500, 2269, single, b.NO_STYLE, "Sega")
+        with self.assertRaises(ValueError):
+            b.render_seg_layout(2500, 2269, [], b.NO_STYLE)
+
+
 if __name__ == "__main__":
     unittest.main()

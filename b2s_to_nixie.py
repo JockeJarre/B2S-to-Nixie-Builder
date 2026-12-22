@@ -41,6 +41,18 @@ except ImportError as exc:
 MIN_SIDE = 4
 BATCH_MIN_SCORE = 0.85
 
+# Aspect-ratio guard for image detection. DMD/LCD windows measured on B2S
+# art cluster around 3.5:1 (3:1–4:1 dot grids plus bezel), while multi-digit
+# segment windows start around 4.5:1 and short 2-digit windows drop well
+# below 2:1. A dark panel outside this band is not a DMD opening, so the
+# detector never proposes it. B2S metadata (<Scores> reels vs <Displays>
+# records) decides the display family first; this band is the sanity guard
+# that image detection only ever suggests DMD-like windows.
+DMD_ASPECT_CENTER = 3.5
+DMD_ASPECT_TOLERANCE = 0.28
+DMD_ASPECT_BAND = (DMD_ASPECT_CENTER * (1 - DMD_ASPECT_TOLERANCE),
+                   DMD_ASPECT_CENTER * (1 + DMD_ASPECT_TOLERANCE))
+
 # The magnifier window is docked in the bottom-right corner of the app
 # window and shows the artwork around the cursor at LOUPE_ZOOM source
 # pixels per screen pixel.
@@ -380,7 +392,7 @@ def detect_dmd_openings(image: Image.Image, limit: int = 5) -> list[Detection]:
                     continue
                 seen.add(box)
                 w, h = right - left, bottom - top
-                if h < min_height or not 1.35 <= w / h <= 12:
+                if h < min_height or not DMD_ASPECT_BAND[0] <= w / h <= DMD_ASPECT_BAND[1]:
                     continue
                 area = w * h / (sw * sh)
                 if not 0.008 <= area <= 0.8:
@@ -610,6 +622,155 @@ def read_existing_displays(text: str):
         return False, None
     children = read_dmd_children(text)
     return True, (children[0] if children else None)
+
+
+_SCORE_CHILD_RE = re.compile(
+    r"""<Score\b(?:[^>"']|"[^"]*"|'[^']*')*?(?:/>|>.*?</Score>)""", re.DOTALL)
+
+# The .nix Type: line accepts these hardware families; a single multi-digit
+# count across the score reels identifies two of them unambiguously (Williams
+# WPC 2x16 alphanumerics, Gottlieb 2x20).
+SEG_FAMILIES = ("Williams", "Gottlieb", "Bally", "Atari")
+FAMILY_BY_DIGITS = {16: "Williams", 20: "Gottlieb"}
+
+# Seg render styles the Nixie parser accepts, next to the shared DMD styles.
+SEG_STYLE_OPTIONS = (NO_STYLE,) + STYLES + ("Blue VFD", "Green VFD")
+
+
+def read_seg_reels(text: str) -> list[dict]:
+    """Attribute dicts of every backglass <Score> reel, in document order.
+
+    Score reels are B2S's description of segment and alphanumeric displays:
+    Digits is the element count, LocX/LocY/Width/Height the window on the
+    parent art, Spacing the gap between digits. Keys are lower-cased.
+
+    Only Parent="Backglass" reels qualify (a reel without a Parent counts as
+    one): their coordinates live on the backglass artwork, the only space a
+    Backglass .nix spans. Reels parented to the DMD sit inside the DMD image
+    instead — RUSH's 2x14-digit score strip, for example, uses 932x173 DMD
+    coordinates — so placing them on the backglass would put them in the
+    wrong spot entirely. Such files keep their ordinary DMD routing.
+    """
+    reels = []
+    for score in _SCORE_CHILD_RE.finditer(text):
+        attrs = {}
+        for found in _DMD_ATTR_RE.finditer(score.group(0)):
+            name, double, single = found.group(1), found.group(2), found.group(3)
+            attrs[name.lower()] = double if double is not None else single
+        if (attrs.get("parent") or "backglass").lower() != "backglass":
+            continue
+        reels.append(attrs)
+    return reels
+
+
+def classify_display_family(reels: list[dict], override: str = "(auto)") -> str:
+    """Hardware family hint for SegDisplay visuals, or "" when unknown.
+
+    An explicit override wins; otherwise one multi-digit count across all
+    reels identifies the family. Single-digit reels are bonus indicators and
+    never decide the family.
+    """
+    if override in SEG_FAMILIES:
+        return override
+    counts = set()
+    for reel in reels:
+        try:
+            digits = int(float(reel.get("digits", "")))
+        except ValueError:
+            continue
+        if digits >= 2:
+            counts.add(digits)
+    if len(counts) == 1:
+        return FAMILY_BY_DIGITS.get(counts.pop(), "")
+    return ""
+
+
+def seg_x_offsets(width: int, digits: int, spacing: float) -> list[float]:
+    """Element offsets across a reel: digit width plus the inter-digit gap."""
+    if digits <= 1:
+        return [0.0]
+    step = (width - (digits - 1) * spacing) / digits + spacing
+    return [round(i * step, 2) for i in range(digits)]
+
+
+def parse_seg_reels(reels: list[dict], width: int, height: int) -> list[dict]:
+    """Normalised reel dicts (int locx/locy/width/height, digits, spacing).
+
+    Reels with unusable numbers or a window falling outside the artwork are
+    dropped: they could never become a valid SegDisplay visual. The editor
+    and batch share this so both position exactly the same reels.
+    """
+    parsed = []
+    for reel in reels:
+        try:
+            x = int(float(reel["locx"]))
+            y = int(float(reel["locy"]))
+            w = int(float(reel["width"]))
+            h = int(float(reel["height"]))
+            digits = int(float(reel["digits"]))
+            spacing = float(reel.get("spacing") or 0)
+        except (KeyError, ValueError, TypeError):
+            continue
+        if digits < 1 or w < MIN_SIDE or h < MIN_SIDE:
+            continue
+        if x < 0 or y < 0 or x + w > width or y + h > height:
+            continue
+        parsed.append({"locx": x, "locy": y, "width": w, "height": h,
+                       "digits": digits, "spacing": spacing})
+    return parsed
+
+
+def render_seg_layout(width: int, height: int, reels: list[dict], style: str,
+                      family: str = "") -> str:
+    """A Backglass .nix layout: one SegDisplay visual per score reel.
+
+    The layout spans the whole backglass so its units map 1:1 onto the art
+    (the plugin fits the layout to the view and letterboxes only on mismatch).
+    NElements and XPos always agree because the plugin silently skips a seg
+    visual whose element count differs from the controller's seg source.
+    """
+    if style not in SEG_STYLE_OPTIONS:
+        raise ValueError(f"Unsupported style selection: {style}")
+    if family not in ("",) + SEG_FAMILIES:
+        raise ValueError(f"Unsupported display family: {family}")
+    blocks = []
+    for index, reel in enumerate(reels):
+        try:
+            x = int(float(reel["locx"]))
+            y = int(float(reel["locy"]))
+            w = int(float(reel["width"]))
+            h = int(float(reel["height"]))
+            digits = int(float(reel["digits"]))
+            spacing = float(reel.get("spacing") or 0)
+        except (KeyError, ValueError, TypeError):
+            continue
+        if digits < 1 or w < MIN_SIDE or h < MIN_SIDE:
+            continue
+        validate_rect((x, y, w, h), width, height)
+        offsets = seg_x_offsets(w, digits, spacing)
+        lines = [
+            "        - SegDisplay:",
+            f"            Rect: [{x},{y},{w},{h}]",
+            f"            Src: ctrl://default/seg?id={index}",
+            f"            NElements: {digits}",
+            "            XPos: [" + ", ".join(f"{o:g}" for o in offsets) + "]",
+        ]
+        if family:
+            lines.append(f"            Type: {family}")
+        if style != NO_STYLE:
+            lines.append(f"            Style: {style}")
+        blocks.append("\n".join(lines))
+    if not blocks:
+        raise ValueError("The B2S file carries no usable score reels for a "
+                         "segment display layout.")
+    return (
+        "- Backglass\n"
+        f"    Width: {width}\n"
+        f"    Height: {height}\n"
+        "    Fit: Contain\n\n"
+        "    Visuals:\n"
+        + "\n\n".join(blocks) + "\n"
+    )
 
 
 def read_b2s_text(path: Path):
@@ -853,6 +1014,40 @@ def save_outputs(picture: PictureCandidate, source: Path,
     return paths[0], paths[1], list(backups.values())
 
 
+def save_seg_layout(source: Path, width: int, height: int, reels: list[dict],
+                    style: str, family: str, nix_filename: str,
+                    backup_existing: bool = False, *,
+                    expected_states=None) -> tuple[Path, list[Path]]:
+    """Write a SegDisplay .nix layout beside the B2S; return (path, backups).
+
+    Score reels position themselves from the file's <Scores> metadata, so
+    unlike the DMD path no PNG artwork is extracted. The same state,
+    backup and atomic-install rules as save_outputs apply.
+    """
+    validate_filename(nix_filename, ".nix")
+    path = source.parent / nix_filename
+    if source.resolve() == path.resolve():
+        raise ValueError("Cannot overwrite the original B2S file")
+    layout = render_seg_layout(width, height, reels, style, family)
+    state = output_state(path)
+    if expected_states is not None and state != expected_states:
+        raise FileExistsError("Outputs changed since preview. Scan again.")
+    if state is not None and not backup_existing:
+        raise FileExistsError(f"Output already exists: {path}")
+    backups = []
+    if state is not None:
+        backups.append(verified_backup(path,
+                                       datetime.now().strftime("%Y%m%d-%H%M%S-%f")))
+    staged = stage_file(path, layout.encode("utf-8"))
+    try:
+        if output_state(path) != state:
+            raise FileExistsError("Outputs changed while saving. Review the files again.")
+        install_file(staged, path, state)
+    finally:
+        staged.unlink(missing_ok=True)
+    return path, backups
+
+
 @dataclass(frozen=True)
 class BatchItem:
     source: Path
@@ -863,6 +1058,10 @@ class BatchItem:
     openings: int = 0
     states: tuple = ()
     fingerprint: bytes = b""
+    # Seg (alphanumeric/segment) display file: scoring comes from <Scores>
+    # reels, never from image detection. reels holds the parsed reel dicts.
+    seg: bool = False
+    reels: tuple = ()
 
     @property
     def names(self):
@@ -877,6 +1076,8 @@ class BatchItem:
 
     @property
     def detection(self):
+        if self.seg:
+            return f"SegDisplay · {len(self.reels)} reel(s)"
         if not self.best:
             return "No opening" if self.artwork != "None" else "—"
         return f"{self.openings} found · {self.best.score:.0%} · " + ", ".join(map(str, self.best.rect))
@@ -898,15 +1099,46 @@ def inspect_batch(source, tables=None):
         item = replace(item, states=states)
         if source.is_symlink() or not is_b2s_file(source):
             raise ValueError("Not a regular .directb2s or .B2SPro file.")
-        # Files that already carry authored overlays are left alone: batch
-        # never rewrites somebody else's <Displays> configuration. Encodings
-        # this tool cannot decode still preview normally; only in-file saving
-        # refuses them later.
+        # Encodings this tool cannot decode still preview normally; only
+        # in-file saving refuses them later.
         try:
             text, _, _ = read_b2s_text(source)
         except ValueError:
             text = None
+        reels = read_seg_reels(text) if text is not None else []
+        if reels:
+            # Metadata wins, always: backglass <Score> reels mean the scoring
+            # displays are segment/alphanumeric, never DMD/LCD. Even an
+            # authored <Displays> section does not turn such a file into a
+            # DMD file; their own rectangles position them on the backglass
+            # art and image detection never runs. Files whose reels all sit
+            # on the DMD (Parent="DMD") never get here and keep DMD routing.
+            digest = hashlib.sha256()
+            try:
+                pics = picture_candidates(source, digest=digest)
+            except ValueError:
+                pics = []
+            pic = next((p for p in pics if p.element_name.lower() == "backglassimage"),
+                       pics[0] if pics else None)
+            if pic is None:
+                return replace(item, status="Skipped",
+                               reason="No embedded artwork to position the score reels on."), None
+            parsed = parse_seg_reels(reels, pic.width, pic.height)
+            item = replace(item, seg=True, reels=tuple(parsed), artwork=pic.description,
+                           fingerprint=digest.digest())
+            reasons = []
+            if len(parsed) != len(reels):
+                reasons.append(f"{len(reels) - len(parsed)} of {len(reels)} reels "
+                               f"do not fit the artwork.")
+            notice = layout_notice(source, nix, tables)
+            if notice:
+                reasons.append(notice)
+            if reasons:
+                return replace(item, status="Needs Review", reason=" ".join(reasons)), None
+            return replace(item, status="Ready"), pic
         if text is not None:
+            # No score reels: an authored <Displays> section means somebody
+            # else configured this file; batch never rewrites it.
             authored, _ = read_existing_displays(text)
             if authored:
                 return replace(item, status="Skipped",
@@ -1029,10 +1261,30 @@ def generate_batch(rows, allow_replace, style, source_uri, dots, cancel, progres
             continue
         progress(f"Generating {index+1}/{len(rows)}  ·  {row.source.name}")
         try:
+            if row.seg and in_file:
+                # In-file mode only writes <DMD> overlays; score reels are
+                # rendered by the plugin from the file's own <Scores> data,
+                # so a seg file only ever gets a .nix layout beside it.
+                results.append(replace(row, status="Skipped",
+                                       reason="Score displays are written as .nix layouts; "
+                                              "in-file mode only writes DMD overlays."))
+                continue
             current, pic = inspect_batch(row.source)
-            if current != row or pic is None or row.best is None:
+            if current != row or pic is None or (row.best is None and not row.seg):
                 results.append(replace(row, status="Needs Review",
                                        reason="Source, outputs or layout changed. Scan again."))
+                continue
+            if row.seg:
+                family = classify_display_family(row.reels)
+                nix_name = row.names[1]
+                nix_path, backups = save_seg_layout(
+                    row.source, pic.width, pic.height, list(row.reels), style, family,
+                    nix_name, backup_existing=allow_replace,
+                    expected_states=row.states[1] if len(row.states) == 2 else None)
+                lines = ["Created " + nix_path.name]
+                lines.extend("Backup " + b.name for b in backups)
+                results.append(replace(row, status="Generated", reason=" · ".join(lines),
+                                       states=(row.states[0], output_state(nix_path))))
                 continue
             if in_file:
                 # Batch detects DMD-family art only, so one ScoreView record.
@@ -1126,6 +1378,13 @@ def create_app(initial_file: Path | None = None):
             self.style = ttk.Combobox(settings, values=STYLE_OPTIONS, state="readonly",
                                       textvariable=app.style, width=16)
             self.style.pack(side="left", padx=6)
+            # Score-reel files get one SegDisplay visual per reel; the family
+            # override wins over the digit-count auto-detection.
+            ttk.Label(settings, text="Seg family").pack(side="left", padx=(14, 0))
+            self.seg_family = ttk.Combobox(settings, values=("(auto)",) + SEG_FAMILIES,
+                                           state="readonly", width=11)
+            self.seg_family.set("(auto)")
+            self.seg_family.pack(side="left", padx=6)
             ttk.Label(settings, text="Source").pack(side="left", padx=(14, 2))
             source = ttk.Combobox(settings, values=SOURCE_OPTIONS,
                                   textvariable=app.dmd_source, width=26)
@@ -1402,6 +1661,16 @@ def create_app(initial_file: Path | None = None):
             # pixels), so positioning DMD art and backglass art side by side
             # never removes the other one.
             self.rects_by_image: dict[int, tuple[int, int, int, int]] = {}
+            # Seg (alphanumeric/segment) display mode: the file's <Scores>
+            # reels are the scoring displays. Each reel becomes one
+            # SegDisplay visual. The metadata already carries the position,
+            # so the editor only marks the reels for confirmation and never
+            # lets them be moved or resized. seg_reels entries are
+            # normalised dicts with int locx/locy/width/height plus
+            # digits/spacing.
+            self.seg_mode = False
+            self.seg_reels: list[dict] = []
+            self.seg_family = tk.StringVar(value="(auto)")
             # Index into self.pictures for each quick-switch button kind;
             # filled by refresh_image_buttons() on every file load.
             self.image_button_index: dict[str, int | None] = {}
@@ -1458,8 +1727,13 @@ def create_app(initial_file: Path | None = None):
             mode_box = ttk.Frame(footer)
             mode_box.pack(side="right", padx=(0, 4))
             for value, text in (("files", "PNG + .nix"), ("b2s", "Save into B2S file")):
-                ttk.Radiobutton(mode_box, text=text, value=value, variable=self.output_mode,
-                                command=self.update_mode).pack(side="left", padx=4)
+                radio = ttk.Radiobutton(mode_box, text=text, value=value,
+                                        variable=self.output_mode, command=self.update_mode)
+                radio.pack(side="left", padx=4)
+                if value == "b2s":
+                    # Seg files never write <Displays>; the radio disables
+                    # itself while a score-reel file is open.
+                    self.mode_b2s_radio = radio
             status_label = ttk.Label(footer, textvariable=self.status, anchor="w",
                                      justify="left", wraplength=520)
             status_label.pack(side="left", fill="x", expand=True)
@@ -1554,21 +1828,30 @@ def create_app(initial_file: Path | None = None):
                       foreground="#135f45", justify="left", wraplength=side_width-58).pack(anchor="w", pady=(0, 9))
             autodetect_buttons = ttk.Frame(side)
             autodetect_buttons.pack(fill="x", pady=(0, 7))
-            ttk.Button(autodetect_buttons, text="Auto-detect DMD", command=self.auto_detect).pack(
-                side="left", fill="x", expand=True, padx=(0, 3))
+            self.autodetect_button = ttk.Button(autodetect_buttons, text="Auto-detect DMD",
+                                                command=self.auto_detect)
+            self.autodetect_button.pack(side="left", fill="x", expand=True, padx=(0, 3))
             self.next_button = ttk.Button(autodetect_buttons, text="Next candidate",
                                           command=self.next_detection, state="disabled")
             self.next_button.pack(side="left", fill="x", expand=True, padx=(3, 0))
-            ttk.Label(side, text="DMD rectangle (original pixels)").pack(anchor="w")
+            self.rect_label = ttk.Label(side, text="DMD rectangle (original pixels)")
+            self.rect_label.pack(anchor="w")
             coords = ttk.Frame(side)
             coords.pack(fill="x", pady=3)
+            self.coord_entries = []
             for idx, (name, var) in enumerate((("X",self.x),("Y",self.y),("W",self.w),("H",self.h))):
                 ttk.Label(coords, text=name).grid(row=idx // 2, column=(idx % 2)*2, sticky="w", padx=2, pady=3)
-                ttk.Entry(coords, textvariable=var, width=10).grid(row=idx // 2, column=(idx % 2)*2+1, sticky="ew", padx=2)
+                entry = ttk.Entry(coords, textvariable=var, width=10)
+                entry.grid(row=idx // 2, column=(idx % 2)*2+1, sticky="ew", padx=2)
+                self.coord_entries.append(entry)
             coords.columnconfigure(1, weight=1)
             coords.columnconfigure(3, weight=1)
-            ttk.Button(side, text="Apply typed rectangle", command=self.apply_rect).pack(fill="x", pady=(3, 6))
-            ttk.Checkbutton(side, text="Lock drag selection to 4:1", variable=self.lock_ratio).pack(anchor="w")
+            self.apply_button = ttk.Button(side, text="Apply typed rectangle",
+                                           command=self.apply_rect)
+            self.apply_button.pack(fill="x", pady=(3, 6))
+            self.lock_check = ttk.Checkbutton(side, text="Lock drag selection to 4:1",
+                                              variable=self.lock_ratio)
+            self.lock_check.pack(anchor="w")
             ttk.Checkbutton(side, text="Show magnifier (4×)", variable=self.loupe_on,
                             command=self.toggle_loupe).pack(anchor="w")
             ttk.Checkbutton(side, text="Weird colors (dark boost)", variable=self.dark_boost,
@@ -1576,7 +1859,21 @@ def create_app(initial_file: Path | None = None):
             ttk.Label(side, text="Arrows move • + / − resize\nShift + / − width only\nCtrl + / − height only\nCtrl + arrows resize one edge",
                       foreground="#135f45", justify="left", wraplength=side_width-50).pack(anchor="w", pady=(6, 0))
             ttk.Label(side, text="Nixie DMD style").pack(anchor="w", pady=(12,2))
-            ttk.Combobox(side, textvariable=self.style, state="readonly", values=STYLE_OPTIONS).pack(fill="x")
+            self.style_combo = ttk.Combobox(side, textvariable=self.style, state="readonly",
+                                            values=STYLE_OPTIONS)
+            self.style_combo.pack(fill="x")
+            # Seg-only setting: the hardware family override for the
+            # SegDisplay visuals. The frame stays hidden on the DMD path.
+            self.seg_frame = ttk.Frame(side)
+            ttk.Label(self.seg_frame, text="Display family").pack(anchor="w", pady=(10, 2))
+            ttk.Combobox(self.seg_frame, textvariable=self.seg_family,
+                         values=("(auto)",) + SEG_FAMILIES,
+                         state="readonly").pack(fill="x")
+            ttk.Label(self.seg_frame,
+                      text="Auto detects the family from the reel digit count; "
+                           "an override wins.",
+                      foreground="#555555", justify="left",
+                      wraplength=side_width-58).pack(anchor="w", pady=(4, 0))
 
             ttk.Label(side, text="Display source (controller URI)", padding=(0, 10, 0, 0)).pack(anchor="w")
             ttk.Combobox(side, textvariable=self.dmd_source, values=SOURCE_OPTIONS).pack(fill="x")
@@ -1591,8 +1888,10 @@ def create_app(initial_file: Path | None = None):
 
             ttk.Separator(side).pack(fill="x", pady=14)
             ttk.Label(side, text="Generated file names (beside B2S)").pack(anchor="w")
-            ttk.Label(side, text="PNG artwork:").pack(anchor="w", pady=(6,2))
-            ttk.Entry(side, textvariable=self.png_name).pack(fill="x")
+            self.png_label = ttk.Label(side, text="PNG artwork:")
+            self.png_label.pack(anchor="w", pady=(6,2))
+            self.png_entry = ttk.Entry(side, textvariable=self.png_name)
+            self.png_entry.pack(fill="x")
             ttk.Label(side, text="Nixie layout:").pack(anchor="w", pady=(6,2))
             ttk.Entry(side, textvariable=self.nix_name).pack(fill="x")
             ttk.Label(side, text="With Make backup on, existing outputs are backed\nup before they are replaced.",
@@ -1657,16 +1956,107 @@ def create_app(initial_file: Path | None = None):
             # instead of a fresh auto-detection. Auto-detect stays one click away.
             self.rects_by_image.clear()
             saved = []
+            reels = []
             try:
                 text, _, _ = read_b2s_text(source)
                 saved = read_dmd_children(text)
+                reels = read_seg_reels(text)
             except (ValueError, OSError):
                 saved = []
-            if saved:
-                self.apply_saved_overlays(saved)
+            if reels:
+                # Metadata wins: backglass <Score> reels mean the scoring
+                # displays are segment/alphanumeric (SegDisplay), never
+                # dot-matrix DMDs. Image detection must not run for these
+                # files. (DMD-parented reels never reach here; the file keeps
+                # its ordinary DMD routing.)
+                self.enter_seg_mode(reels)
             else:
-                self.select_image()
+                self.exit_seg_mode()
+                if saved:
+                    self.apply_saved_overlays(saved)
+                else:
+                    self.select_image()
             return True
+
+        def enter_seg_mode(self, reels: list[dict]):
+            """Switch the editor to the SegDisplay path for this file.
+
+            The <Scores> metadata already carries every reel's position on
+            the backglass art, so the editor only marks the reels for
+            confirmation; they are never moved or resized. DMD detection,
+            the PNG export and the in-file mode all stand down while a
+            score-reel file is open.
+            """
+            self.seg_mode = True
+            self.detections = []
+            self.detection_index = 0
+            self.next_button.configure(state="disabled")
+            self.autodetect_button.configure(state="disabled")
+            # Score reels are positioned on the backglass artwork.
+            idx = next((i for i, pic in enumerate(self.pictures)
+                        if pic.element_name.lower() == "backglassimage"), 0)
+            self.current = self.pictures[idx]
+            self.current_index = idx
+            self.source_menu.current(idx)
+            self.source_menu.configure(state="disabled")
+            for btn in self.image_buttons.values():
+                btn.configure(state="disabled")
+            # The rectangle fields and drag selection stand down: the
+            # metadata positions are authoritative, nothing is editable.
+            self.rect_label.configure(text="Score windows (from B2S metadata)")
+            for entry in self.coord_entries:
+                entry.configure(state="disabled")
+            self.apply_button.configure(state="disabled")
+            self.lock_check.configure(state="disabled")
+            self.style_combo.configure(values=SEG_STYLE_OPTIONS)
+            if self.style.get() not in SEG_STYLE_OPTIONS:
+                self.style.set(NO_STYLE)
+            self.png_entry.configure(state="disabled")
+            self.mode_b2s_radio.configure(state="disabled")
+            self.output_mode.set("files")
+            self.update_mode()
+            self.seg_frame.pack(fill="x", pady=(6, 0), after=self.style_combo)
+            parsed = parse_seg_reels(reels, self.current.width, self.current.height)
+            self.seg_reels = parsed
+            self.drag_start = None
+            self.rect = None
+            for var in (self.x, self.y, self.w, self.h):
+                var.set("")
+            self.redraw()
+            if parsed:
+                dropped = len(reels) - len(parsed)
+                self.status.set(f"Score display detected: {len(parsed)} reel(s) in the "
+                                f"<Scores> metadata"
+                                + (f", {dropped} unusable" if dropped else "")
+                                + ". Positions come from the B2S file and are marked "
+                                  "on the artwork for confirmation.")
+            else:
+                self.status.set("The file defines score reels, but none fits the "
+                                "backglass artwork. Nothing to position.")
+
+        def exit_seg_mode(self):
+            """Restore the DMD editor UI after a seg file was open."""
+            if not self.seg_mode:
+                return
+            self.seg_mode = False
+            self.seg_reels = []
+            self.seg_family.set("(auto)")
+            self.seg_frame.pack_forget()
+            self.rect_label.configure(text="DMD rectangle (original pixels)")
+            for entry in self.coord_entries:
+                entry.configure(state="normal")
+            self.apply_button.configure(state="normal")
+            self.lock_check.configure(state="normal")
+            self.style_combo.configure(values=STYLE_OPTIONS)
+            if self.style.get() not in STYLE_OPTIONS:
+                self.style.set(NO_STYLE)
+            self.autodetect_button.configure(state="normal")
+            self.source_menu.configure(state="readonly")
+            self.mode_b2s_radio.configure(state="normal")
+            self.png_entry.configure(state="normal")
+            self.refresh_image_buttons()
+            self.output_mode.set("files")
+            self.update_mode()
 
         def apply_saved_overlays(self, records: list[dict]):
             """Prefill from every <DMD> the file already defines.
@@ -1982,8 +2372,28 @@ def create_app(initial_file: Path | None = None):
             self.preview_img = ImageTk.PhotoImage(thumb, master=self.root)
             self.canvas.delete("all")
             self.canvas.create_image(ox, oy, anchor="nw", image=self.preview_img, tags="art")
+            if self.seg_mode:
+                # Mark every score reel from the metadata; none is selected.
+                for index, reel in enumerate(self.seg_reels):
+                    self.draw_reel_outline(index, (reel["locx"], reel["locy"],
+                                                   reel["width"], reel["height"]))
             if self.rect:
                 self.draw_box(self.rect)
+
+        def draw_reel_outline(self, index: int, rect):
+            """Blue mark for one score reel from the <Scores> metadata."""
+            x, y, w, h = rect
+            ox, oy, sw, sh = self.preview_bounds
+            sx, sy = sw / self.current.width, sh / self.current.height
+            x0, y0 = ox + x * sx, oy + y * sy
+            x1, y1 = ox + (x + w) * sx, oy + (y + h) * sy
+            tags = ("reel", f"reel{index}")
+            self.canvas.create_rectangle(x0, y0, x1, y1, outline="#5599ff", width=1,
+                                         tags=tags)
+            if x1 - x0 >= 46 and y1 - y0 >= 14:
+                self.canvas.create_text(x0 + 3, y0 + 3, anchor="nw",
+                                        text=f"Score {index + 1}", fill="#aaccff",
+                                        font=("Segoe UI", 8), tags=tags)
 
         def draw_box(self, rect):
             self.canvas.delete("selection")
@@ -1993,8 +2403,9 @@ def create_app(initial_file: Path | None = None):
             x0, y0 = ox + x * sx, oy + y * sy
             x1, y1 = ox + (x + w) * sx, oy + (y + h) * sy
             self.canvas.create_rectangle(x0, y0, x1, y1, outline="#00ff88", width=2, tags="selection")
+            label = f"DMD  {x},{y}  {w}x{h}"
             if x1 - x0 >= 190 and y1 - y0 >= 28:
-                self.canvas.create_text(x0+5, y0+5, anchor="nw", text=f"DMD  {x},{y}  {w}x{h}",
+                self.canvas.create_text(x0+5, y0+5, anchor="nw", text=label,
                                         fill="white", font=("Segoe UI", 10, "bold"), tags="selection")
 
         def clamp_pointer(self, event):
@@ -2005,6 +2416,10 @@ def create_app(initial_file: Path | None = None):
 
         def start_drag(self, event):
             self.drag_start = None
+            if self.seg_mode:
+                # Score windows come from the metadata; nothing is drawn or
+                # moved with the mouse while a seg file is open.
+                return
             if self.current:
                 self.canvas.focus_set()
                 ox, oy, sw, sh = self.preview_bounds
@@ -2056,6 +2471,10 @@ def create_app(initial_file: Path | None = None):
             self.set_rect(rect, "Typed rectangle applied. Arrows move 1 px; + / − resize; Shift makes steps 10 px.")
 
         def update_mode(self):
+            if self.seg_mode:
+                # Seg files only ever produce a .nix layout beside the B2S.
+                self.generate_button.configure(text="Generate .nix")
+                return
             self.generate_button.configure(
                 text="Save into B2S file" if self.output_mode.get() == "b2s"
                 else "Generate PNG + .nix")
@@ -2070,8 +2489,9 @@ def create_app(initial_file: Path | None = None):
             if self.source is None or self.current is None:
                 messagebox.showwarning("Nothing loaded", "Open a .directb2s or .B2SPro file first.")
                 return
-            in_file = self.output_mode.get() == "b2s"
+            in_file = self.output_mode.get() == "b2s" and not self.seg_mode
             backup = None
+            rect = None
             try:
                 dots = (int(self.dots_x.get()),int(self.dots_y.get()))
                 source_uri = validate_source(self.dmd_source.get())
@@ -2095,6 +2515,22 @@ def create_app(initial_file: Path | None = None):
                     rect = positions.get(self.current_index)
                     backup = save_into_b2s(self.source, overlays, self.style.get(),
                                            source_uri, dots, backup=self.backup.get())
+                elif self.seg_mode:
+                    # SegDisplay layout: one visual per score reel, exactly
+                    # as positioned on the backglass art. No PNG is needed;
+                    # the plugin renders the reels over the table's own art.
+                    nix_name = self.nix_name.get().strip()
+                    validate_filename(nix_name, ".nix")
+                    notice = layout_notice(self.source, nix_name)
+                    if notice and not messagebox.askyesno(
+                            "Check VPX compatibility", notice + "\n\nGenerate anyway?"):
+                        return
+                    family = classify_display_family(self.seg_reels, self.seg_family.get())
+                    nix, backups = save_seg_layout(
+                        self.source, self.current.width, self.current.height,
+                        self.seg_reels, self.style.get(), family, nix_name,
+                        backup_existing=self.backup.get(),
+                        expected_states=output_state(self.source.parent / nix_name))
                 else:
                     rect = parse_rectangle_fields((self.x.get(), self.y.get(), self.w.get(), self.h.get()),
                                                    self.current.width, self.current.height)
@@ -2112,7 +2548,7 @@ def create_app(initial_file: Path | None = None):
                                  nix_name,source_uri,dots,png_name, backup_existing=self.backup.get(),
                                  expected_states=states)
             except ValueError as exc:
-                messagebox.showwarning("Check DMD selection", str(exc))
+                messagebox.showwarning("Check selection", str(exc))
                 return
             except FileExistsError as exc:
                 self.log_message("Error: " + str(exc))
@@ -2137,6 +2573,13 @@ def create_app(initial_file: Path | None = None):
                 else:
                     self.log_message("No backup: Make backup is off.")
                     self.status.set(f"Saved the overlay into {self.source.name}. No backup.")
+            elif self.seg_mode:
+                self.log_message("Created " + nix.name)
+                for backup_path in backups:
+                    self.log_message("Backup " + backup_path.name)
+                self.log_message("Original B2S unchanged.")
+                self.status.set(f"Generated {nix.name} from {len(self.seg_reels)} "
+                                f"score reel(s). Original B2S unchanged.")
             else:
                 for line in output_report(png, nix, backups).splitlines():
                     self.log_message(line)
