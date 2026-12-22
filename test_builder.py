@@ -727,6 +727,14 @@ class Builder(unittest.TestCase):
         self.source.write_text(text.replace("</DirectB2SData>",
                                             f"<Scores>{reels}</Scores></DirectB2SData>"))
 
+    def write_dmd_location(self, x, y):
+        """Give the fixture file a <DMDDefaultLocation> header element."""
+        self.source_written = True
+        text = self.source.read_text()
+        self.source.write_text(text.replace(
+            "</DirectB2SData>",
+            f'<DMDDefaultLocation LocX="{x}" LocY="{y}" /></DirectB2SData>'))
+
     def test_gui_seg_mode_is_metadata_readonly(self):
         self.write_scores(
             '<Score Parent="Backglass" ID="1" Digits="16" Spacing="5" '
@@ -827,6 +835,43 @@ class Builder(unittest.TestCase):
         self.assertIn("Rect: [56,422,700,100]", scoreview)
         self.assertIn("Created " + PNG, self.log_text(app))
         self.assertEqual(with_hybrid, self.source.read_bytes())
+
+    def test_gui_seg_dmd_reels_seat_on_backglass_grill(self):
+        # Cyclone style: every reel is DMD-parented, and a non-zero
+        # <DMDDefaultLocation> seats the DMD section in the backglass
+        # grill. The seated copies are marked on the backglass view too,
+        # and generation emits them in the Backglass section ahead of the
+        # ScoreView originals.
+        self.write_scores(
+            '<Score Parent="DMD" ID="1" Digits="16" Spacing="5" '
+            'LocX="56" LocY="422" Width="700" Height="100"/>')
+        self.write_dmd_location(200, 300)
+        app = self.app()
+        self.assertTrue(app.seg_mode)
+        # One authored reel; the seated copy is a mark, not a display.
+        self.assertEqual(len(app.seg_reels), 1)
+        back_index = next(i for i, p in enumerate(app.pictures)
+                          if p.element_name.lower() == "backglassimage")
+        seated = [m for m in app.seg_reel_marks if m[0] == back_index]
+        self.assertEqual([(m[1], m[2], m[3], m[4]) for m in seated],
+                         [(256, 722, 700, 100)])
+        # The backglass view opens first: the grill reads as Score.
+        self.assertEqual(app.current_index, back_index)
+        self.assertTrue(app.canvas.find_withtag("reel"))
+        self.assertIn("seat in the backglass grill", app.status.get())
+        # Generation writes the seated rect into the Backglass section and
+        # the original into ScoreView; the id counter runs across both.
+        app.generate_button.invoke()
+        app.root.update()
+        nix = self.folder / (TITLE + ".nix")
+        self.assertTrue(nix.is_file())
+        layout = nix.read_text()
+        backglass, scoreview = layout.split("- ScoreView", 1)
+        self.assertIn("Rect: [256,722,700,100]", backglass)
+        self.assertIn("Rect: [56,422,700,100]", scoreview)
+        self.assertIn("Src: ctrl://default/seg?id=0", backglass)
+        self.assertIn("Src: ctrl://default/seg?id=1", scoreview)
+        self.assertFalse((self.folder / PNG).exists())
 
     def test_gui_plain_file_stays_in_dmd_mode(self):
         app = self.app()
@@ -934,6 +979,79 @@ class SegDisplayTests(unittest.TestCase):
         self.assertIn("Rect: [15,11,444,55]", layout)
         self.assertEqual(parsed[1].visuals[0].n_elements, 16)
         self.assertIn("Src: ctrl://default/seg?id=1", layout)
+
+    def test_read_dmd_default_location(self):
+        # Cyclone seats its DMD section in the backglass grill.
+        self.assertEqual(b.read_dmd_default_location(
+            '<DMDDefaultLocation LocX="504" LocY="1320" />'), (504, 1320))
+        # A missing element or unusable numbers read as None; (0, 0) is
+        # the unset default (Dark Chaos, STNG) and parses faithfully.
+        self.assertIsNone(b.read_dmd_default_location('<Name Value="Cyclone" />'))
+        self.assertIsNone(b.read_dmd_default_location('<DMDDefaultLocation LocX="5" />'))
+        self.assertEqual(b.read_dmd_default_location(
+            '<DMDDefaultLocation LocX="0" LocY="0" />'), (0, 0))
+
+    def test_seat_dmd_reels_shifts_dmd_reels_onto_the_backglass(self):
+        reels = b.read_seg_reels(
+            '<Score Parent="DMD" Digits="7" Spacing="5" '
+            'LocX="29" LocY="25" Width="404" Height="57"/>'
+            '<Score Parent="Backglass" Digits="16" Spacing="5" '
+            'LocX="100" LocY="200" Width="400" Height="80"/>')
+        seated = b.seat_dmd_reels(reels, (504, 1320))
+        # Only the DMD reel seats; the copy lands at seat + reel position.
+        self.assertEqual(len(seated), 1)
+        self.assertEqual((seated[0]["locx"], seated[0]["locy"]), ("533", "1345"))
+        self.assertEqual(seated[0]["parent"], "backglass")
+        self.assertEqual(seated[0]["seated"], "1")
+        self.assertEqual(seated[0]["digits"], "7")
+        # A missing or (0, 0) seat yields no copies.
+        self.assertEqual(b.seat_dmd_reels(reels, None), [])
+        self.assertEqual(b.seat_dmd_reels(reels, (0, 0)), [])
+
+    def test_seated_copies_join_the_backglass_group(self):
+        reels = b.read_seg_reels(
+            '<Score Parent="DMD" Digits="7" Spacing="5" '
+            'LocX="29" LocY="25" Width="404" Height="57"/>')
+        blank = Image.new("RGB", (8, 8))
+        pics = [b.PictureCandidate("BackglassImage", 2000, 1660, blank, 0),
+                b.PictureCandidate("DMDImage", 800, 600, blank, 1)]
+        groups = b.seg_layout_groups(reels, pics,
+                                     b.seat_dmd_reels(reels, (504, 1320)))
+        # Backglass first, then ScoreView — the seated copy joins the
+        # backglass group at the shifted position, marked seated.
+        self.assertEqual([g[1] for g in groups], ["Backglass", "ScoreView"])
+        bg_parsed = groups[0][4]
+        self.assertEqual(len(bg_parsed), 1)
+        self.assertEqual((bg_parsed[0]["locx"], bg_parsed[0]["locy"]), (533, 1345))
+        self.assertTrue(bg_parsed[0]["seated"])
+        sv_parsed = groups[1][4]
+        self.assertEqual((sv_parsed[0]["locx"], sv_parsed[0]["locy"]), (29, 25))
+        self.assertFalse(sv_parsed[0]["seated"])
+
+    def test_seated_layout_renders_grill_rects(self):
+        # Cyclone: the seated copy renders in the Backglass section at the
+        # grill position, the original in ScoreView at the DMD position;
+        # the id counter runs across both sections in output order.
+        import nixie_layout as nl
+        reels = b.read_seg_reels(
+            '<Score Parent="DMD" Digits="7" Spacing="5" '
+            'LocX="29" LocY="25" Width="404" Height="57"/>')
+        seated = b.parse_seg_reels(b.seat_dmd_reels(reels, (504, 1320)),
+                                   2000, 1660)
+        original = b.parse_seg_reels(reels, 800, 600)
+        layout = b.render_seg_layout([("Backglass", 2000, 1660, seated),
+                                      ("ScoreView", 800, 600, original)],
+                                     b.NO_STYLE)
+        backglass, scoreview = layout.split("- ScoreView", 1)
+        self.assertIn("Rect: [533,1345,404,57]", backglass)
+        self.assertIn("Rect: [29,25,404,57]", scoreview)
+        self.assertIn("Src: ctrl://default/seg?id=0", backglass)
+        self.assertIn("Src: ctrl://default/seg?id=1", scoreview)
+        parsed = nl.parse_layouts(layout)
+        self.assertEqual([section.window for section in parsed],
+                         ["Backglass", "ScoreView"])
+        self.assertEqual([v.n_elements for section in parsed for v in section.visuals],
+                         [7, 7])
 
     def test_style_and_family_validation(self):
         single = [("Backglass", 2500, 2269, self.reels(self.REELS[0]))]

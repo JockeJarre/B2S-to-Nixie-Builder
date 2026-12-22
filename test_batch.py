@@ -728,6 +728,51 @@ class SegBatchTests(unittest.TestCase):
         self.assertIn("Rect: [100,200,400,80]", layout)
         self.assertIn("Rect: [15,11,444,55]", layout)
 
+    def test_seated_dmd_reels_emit_backglass_grill_rects(self):
+        # Cyclone style: DMD-parented reels plus a non-zero
+        # <DMDDefaultLocation> seat the reels in the backglass grill. The
+        # seated copies join the Backglass section ahead of the ScoreView
+        # originals; the authored reel count stays one.
+        reel = ('<Score Parent="DMD" Digits="7" Spacing="5" '
+                'LocX="15" LocY="11" Width="444" Height="55"/>')
+        source = seg_fixture(self.base, "Cyc", reel,
+                             tags=("BackglassImage", "DMDImage"))
+        source.write_text(source.read_text().replace(
+            "</DirectB2SData>",
+            '<DMDDefaultLocation LocX="100" LocY="250" /></DirectB2SData>'))
+        before = fingerprint(source)
+        row, _ = b.inspect_batch(source)
+        self.assertTrue(row.seg)
+        self.assertEqual(row.status, "Ready", row.reason)
+        self.assertIn("1 reel(s)", row.detection)
+        results = self.generate([row])
+        self.assertEqual(results[0].status, "Generated", results[0].reason)
+        layout = source.with_suffix(".nix").read_text()
+        backglass, scoreview = layout.split("- ScoreView", 1)
+        self.assertIn("Rect: [115,261,444,55]", backglass)
+        self.assertIn("Rect: [15,11,444,55]", scoreview)
+        self.assertIn("Src: ctrl://default/seg?id=0", backglass)
+        self.assertIn("Src: ctrl://default/seg?id=1", scoreview)
+        self.assertEqual(fingerprint(source), before)
+
+    def test_zero_dmd_default_location_seats_nothing(self):
+        # (0, 0) is the unset default (Dark Chaos, STNG): the DMD reels
+        # stay ScoreView-only and no Backglass section appears.
+        reel = ('<Score Parent="DMD" Digits="7" Spacing="5" '
+                'LocX="15" LocY="11" Width="444" Height="55"/>')
+        source = seg_fixture(self.base, "Zero", reel,
+                             tags=("BackglassImage", "DMDImage"))
+        source.write_text(source.read_text().replace(
+            "</DirectB2SData>",
+            '<DMDDefaultLocation LocX="0" LocY="0" /></DirectB2SData>'))
+        row, _ = b.inspect_batch(source)
+        self.assertEqual(row.status, "Ready", row.reason)
+        results = self.generate([row])
+        self.assertEqual(results[0].status, "Generated", results[0].reason)
+        layout = source.with_suffix(".nix").read_text()
+        self.assertNotIn("- Backglass", layout)
+        self.assertIn("- ScoreView", layout)
+
     def test_hybrid_file_with_saved_stamp_exports_dmd_visual(self):
         # Dark Chaos style: score reels plus a saved <DMD> stamp on the DMD
         # art. Batch picks the stamp up and leads the ScoreView section with

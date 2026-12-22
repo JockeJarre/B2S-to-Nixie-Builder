@@ -679,6 +679,62 @@ def read_seg_reels(text: str) -> list[dict]:
     return reels
 
 
+_DMD_DEFAULT_LOC_RE = re.compile(
+    r"""<DMDDefaultLocation\b(?:[^>"']|"[^"]*"|'[^']*')*?(?:/>|>.*?</DMDDefaultLocation>)""",
+    re.DOTALL)
+
+
+def read_dmd_default_location(text: str) -> tuple[int, int] | None:
+    """(LocX, LocY) of the <DMDDefaultLocation> header element, or None.
+
+    The element seats the DMD section on the backglass art: a point in DMD
+    art coordinates maps onto the backglass by adding LocX/LocY — Cyclone
+    seats its four DMD reels in the backglass grill at 504,1320. A missing
+    element or unusable numbers read as None; (0, 0) is the unset default
+    (Dark Chaos, STNG) and seats nothing.
+    """
+    match = _DMD_DEFAULT_LOC_RE.search(text)
+    if match is None:
+        return None
+    attrs = {}
+    for found in _DMD_ATTR_RE.finditer(match.group(0)):
+        name, double, single = found.group(1), found.group(2), found.group(3)
+        attrs[name.lower()] = double if double is not None else single
+    try:
+        return (int(float(attrs["locx"])), int(float(attrs["locy"])))
+    except (KeyError, ValueError, TypeError):
+        return None
+
+
+def seat_dmd_reels(reels: list[dict], dmd_loc: tuple | None) -> list[dict]:
+    """Seated copies of the DMD-parented reels on the backglass grill.
+
+    DMDDefaultLocation seats the DMD section inside a backglass grill, so
+    a DMD reel is also a score window on the backglass art, at
+    DMDDefaultLocation + LocX/LocY. Every DMD reel gets one copy with
+    parent="backglass" and the shifted position, marked seated="1" so the
+    callers can tell the seating copies from authored reels; a missing or
+    (0, 0) seat yields none. Reels with unusable numbers are skipped, and
+    the fit against the backglass art happens in parse_seg_reels like
+    everywhere else.
+    """
+    if dmd_loc is None or not (dmd_loc[0] or dmd_loc[1]):
+        return []
+    dx, dy = dmd_loc
+    seated = []
+    for reel in reels:
+        if (reel.get("parent") or "backglass").lower() != "dmd":
+            continue
+        try:
+            x = int(float(reel["locx"])) + dx
+            y = int(float(reel["locy"])) + dy
+        except (KeyError, ValueError, TypeError):
+            continue
+        seated.append({**reel, "parent": "backglass", "seated": "1",
+                       "locx": str(x), "locy": str(y)})
+    return seated
+
+
 def classify_display_family(reels: list[dict], override: str = "(auto)") -> str:
     """Hardware family hint for SegDisplay visuals, or "" when unknown.
 
@@ -714,7 +770,9 @@ def parse_seg_reels(reels: list[dict], width: int, height: int) -> list[dict]:
 
     Reels with unusable numbers or a window falling outside the artwork are
     dropped: they could never become a valid SegDisplay visual. The editor
-    and batch share this so both position exactly the same reels.
+    and batch share this so both position exactly the same reels. A reel
+    from seat_dmd_reels carries seated=True in its parsed dict, so the
+    callers can count authored and grill-seated reels separately.
     """
     parsed = []
     for reel in reels:
@@ -732,11 +790,13 @@ def parse_seg_reels(reels: list[dict], width: int, height: int) -> list[dict]:
         if x < 0 or y < 0 or x + w > width or y + h > height:
             continue
         parsed.append({"locx": x, "locy": y, "width": w, "height": h,
-                       "digits": digits, "spacing": spacing})
+                       "digits": digits, "spacing": spacing,
+                       "seated": reel.get("seated") == "1"})
     return parsed
 
 
-def seg_layout_groups(reels: list[dict], pictures: list[PictureCandidate]):
+def seg_layout_groups(reels: list[dict], pictures: list[PictureCandidate],
+                      seated=()):
     """Split score reels into per-artwork groups: the editor and batch share
     these so both mark and position exactly the same reels.
 
@@ -747,11 +807,18 @@ def seg_layout_groups(reels: list[dict], pictures: list[PictureCandidate]):
     the group. image_index is None when the file carries reels for that
     parent but embeds no matching artwork — the group still appears so
     callers can report the reels that could not be placed.
+
+    seated holds the grill-seated copies from seat_dmd_reels: DMD reels
+    that also sit on the backglass art at DMDDefaultLocation. They join
+    the Backglass group, so the editor marks and the .nix Backglass section
+    show the grill positions too; their parsed dicts carry seated=True.
     """
     groups = []
     for target, wanted in (("Backglass", "backglass"), ("ScoreView", "dmd")):
         group = [r for r in reels
                  if (r.get("parent") or "backglass").lower() == wanted]
+        if wanted == "backglass":
+            group = group + list(seated)
         if not group:
             continue
         index = overlay_image_index(pictures, target)
@@ -1194,9 +1261,10 @@ class BatchItem:
     fingerprint: bytes = b""
     # Seg (alphanumeric/segment) display file: scoring comes from <Scores>
     # reels, never from image detection. reels holds every parsed reel dict
-    # (backglass group first); seg_groups holds the per-artwork
-    # (image_index, target, width, height, parsed, total) tuples from
-    # seg_layout_groups that generation writes as .nix sections.
+    # (backglass group first, grill-seated copies marked seated=True);
+    # seg_groups holds the per-artwork (image_index, target, width, height,
+    # parsed, total) tuples from seg_layout_groups that generation writes
+    # as .nix sections.
     seg: bool = False
     reels: tuple = ()
     seg_groups: tuple = ()
@@ -1220,7 +1288,10 @@ class BatchItem:
     @property
     def detection(self):
         if self.seg:
-            return (f"SegDisplay · {len(self.reels)} reel(s)"
+            # Authored reels only: the grill-seated copies are the same
+            # reels shown a second time, never extra displays.
+            authored = sum(1 for reel in self.reels if not reel.get("seated"))
+            return (f"SegDisplay · {authored} reel(s)"
                     + (" · DMD stamp" if self.seg_dmd else ""))
         if not self.best:
             return "No opening" if self.artwork != "None" else "—"
@@ -1263,7 +1334,12 @@ def inspect_batch(source, tables=None):
                 pics = picture_candidates(source, digest=digest)
             except ValueError:
                 pics = []
-            groups = seg_layout_groups(reels, pics)
+            # Grill seating: a non-zero <DMDDefaultLocation> seats the DMD
+            # section in a backglass grill (Cyclone), so the DMD reels are
+            # also score windows on the backglass art. The seated copies
+            # join the Backglass group; a (0, 0) default seats nothing.
+            dmd_loc = read_dmd_default_location(text)
+            groups = seg_layout_groups(reels, pics, seat_dmd_reels(reels, dmd_loc))
             placed = [g for g in groups if g[0] is not None]
             if not placed:
                 return replace(item, status="Skipped",
@@ -1293,8 +1369,11 @@ def inspect_batch(source, tables=None):
             if saved_dmd is not None:
                 pic = pics[dmd_index]  # generation exports this art as PNG
             reasons = []
-            if len(parsed) != len(reels):
-                reasons.append(f"{len(reels) - len(parsed)} of {len(reels)} reels "
+            # The fit check counts authored reels: the seated copies are
+            # derived data and never hold a row back on their own.
+            authored = [reel for reel in parsed if not reel.get("seated")]
+            if len(authored) != len(reels):
+                reasons.append(f"{len(reels) - len(authored)} of {len(reels)} reels "
                                f"do not fit the artwork.")
             notice = layout_notice(source, nix, tables)
             if notice:
@@ -1856,12 +1935,13 @@ def create_app(initial_file: Path | None = None):
             # reels are the scoring displays. Each reel becomes one
             # SegDisplay visual. The metadata already carries the position,
             # so the editor only marks the reels for confirmation and never
-            # lets them be moved or resized. seg_reels entries are
-            # normalised dicts with int locx/locy/width/height plus
-            # digits/spacing. seg_groups holds the per-artwork
+            # lets them be moved or resized. seg_reels holds the authored
+            # reels (normalised dicts with int locx/locy/width/height plus
+            # digits/spacing); grill-seated copies of the DMD reels live in
+            # seg_groups only. seg_groups holds the per-artwork
             # (image_index, target, width, height, parsed, total) tuples
-            # from seg_layout_groups; backglass reels are marked on the
-            # backglass art, DMD reels on the DMD art.
+            # from seg_layout_groups; backglass reels and seated copies are
+            # marked on the backglass art, DMD reels on the DMD art.
             self.seg_mode = False
             self.seg_reels: list[dict] = []
             self.seg_groups: list[tuple] = []
@@ -2158,10 +2238,12 @@ def create_app(initial_file: Path | None = None):
             self.saved_rects_by_image.clear()
             saved = []
             reels = []
+            dmd_loc = None
             try:
                 text, _, _ = read_b2s_text(source)
                 saved = read_dmd_children(text)
                 reels = read_seg_reels(text)
+                dmd_loc = read_dmd_default_location(text)
             except (ValueError, OSError):
                 saved = []
             if reels:
@@ -2170,7 +2252,7 @@ def create_app(initial_file: Path | None = None):
                 # whether the reels sit on the backglass art or on the DMD
                 # art. Image detection must not run for these files. A saved
                 # <DMD> stamp still positions the DMD art of a hybrid file.
-                self.enter_seg_mode(reels, saved)
+                self.enter_seg_mode(reels, saved, dmd_loc)
             else:
                 self.exit_seg_mode()
                 if saved:
@@ -2179,18 +2261,22 @@ def create_app(initial_file: Path | None = None):
                     self.select_image()
             return True
 
-        def enter_seg_mode(self, reels: list[dict], saved_records: list[dict]):
+        def enter_seg_mode(self, reels: list[dict], saved_records: list[dict],
+                           dmd_loc: tuple | None = None):
             """Switch the editor to the SegDisplay path for this file.
 
             The <Scores> metadata already carries every reel's position on
             its parent art — backglass reels on the backglass artwork, DMD
             reels on the DMD artwork — so the editor only marks the reels
-            for confirmation; they are never moved or resized. DMD detection,
-            the PNG export and the in-file mode all stand down while a
-            score-reel file is open — except on hybrid files (Dark Chaos):
-            a saved <DMD> stamp on the DMD artwork keeps the DMD rectangle
-            workflow alive on that view, so the generated .nix can lead the
-            ScoreView section with the DMD art.
+            for confirmation; they are never moved or resized. A non-zero
+            <DMDDefaultLocation> seats the DMD section in a backglass grill
+            (Cyclone): seated copies of the DMD reels join the backglass
+            marks, so the grill windows read as Score, never as a DMD
+            opening. DMD detection, the PNG export and the in-file mode all
+            stand down while a score-reel file is open — except on hybrid
+            files (Dark Chaos): a saved <DMD> stamp on the DMD artwork keeps
+            the DMD rectangle workflow alive on that view, so the generated
+            .nix can lead the ScoreView section with the DMD art.
             """
             self.seg_mode = True
             self.detections = []
@@ -2199,7 +2285,8 @@ def create_app(initial_file: Path | None = None):
             self.autodetect_button.configure(state="disabled")
             # Reels are grouped per artwork; the marks follow whichever view
             # is shown, so the image switch stays available.
-            self.seg_groups = seg_layout_groups(reels, self.pictures)
+            self.seg_groups = seg_layout_groups(
+                reels, self.pictures, seat_dmd_reels(reels, dmd_loc))
             placed = [g for g in self.seg_groups if g[0] is not None]
             idx = placed[0][0] if placed else 0
             self.current = self.pictures[idx]
@@ -2259,10 +2346,13 @@ def create_app(initial_file: Path | None = None):
                 self.png_entry.configure(state="normal")
                 self.seg_rect_controls(self.current_index == self.seg_dmd_index)
             parsed = [reel for g in placed for reel in g[4]]
-            self.seg_reels = parsed
-            # Marks per image index: the backglass reels on the backglass
-            # art, the DMD reels on the DMD art (Sword of Fury's grill
-            # windows). Switching views re-marks by image index.
+            # seg_reels counts authored reels only: the seated copies are
+            # the same reels shown a second time, never extra displays.
+            self.seg_reels = [reel for reel in parsed if not reel["seated"]]
+            # Marks per image index: the backglass reels and the seated
+            # grill copies on the backglass art, the DMD reels on the DMD
+            # art (Sword of Fury's grill windows). Switching views re-marks
+            # by image index.
             self.seg_reel_marks = [
                 (idx, x, y, w, h, digits)
                 for idx, _target, _width, _height, group, _total
@@ -2276,13 +2366,19 @@ def create_app(initial_file: Path | None = None):
                 var.set("")
             self.redraw()
             if parsed:
-                dropped = len(reels) - len(parsed)
-                message = (f"Score display detected: {len(parsed)} reel(s) in the "
+                authored = [reel for reel in parsed if not reel["seated"]]
+                seated_count = len(parsed) - len(authored)
+                dropped = len(reels) - len(authored)
+                message = (f"Score display detected: {len(authored)} reel(s) in the "
                            f"<Scores> metadata"
                            + (f", {dropped} unusable" if dropped else "")
                            + ". Positions come from the B2S file and are marked "
                              "on the artwork for confirmation; switch between "
                              "the embedded images to see every reel.")
+                if seated_count:
+                    message += (f" The DMD reels also seat in the backglass "
+                                f"grill: {seated_count} seated copy/copies are "
+                                "marked on the backglass art as well.")
             else:
                 message = ("The file defines score reels, but none fits the "
                            "embedded artwork. Nothing to position.")
